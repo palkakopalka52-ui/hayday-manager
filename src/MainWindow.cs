@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Windows.Automation;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,6 +13,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using WorkBitmap = System.Drawing.Bitmap;
 
@@ -19,230 +23,235 @@ namespace FarmDesk
     internal sealed class MainWindow : Window
     {
         private const int StopKey = 0x78, StopHotkeyId = 0x6a34, WmHotkey = 0x0312;
+        private const string BlueStacksDownload = "https://support.bluestacks.com/hc/en-us/articles/360061525271-How-to-download-and-install-BlueStacks-5";
         private readonly BlueStacksService blue;
         private readonly DataStore store;
         private readonly ManagerSettings state;
         private readonly StackPanel cardList;
-        private readonly TextBlock headerDetails, name, hardware, operation, detail, metric, calibrationInfo;
-        private readonly TextBox comment, batch, price, reserve, wait;
-        private readonly CheckBox advertise, useTestFarm, repeat;
-        private readonly ComboBox windowCap;
-        private readonly Button attach, start, resume, startAll, stopButton, failureShot, calibrate, openAndroid, openGame, inspect, close;
-        private readonly DispatcherTimer poll;
+        private readonly ColumnDefinition sidebarColumn;
+        private readonly DockPanel sidebar;
+        private readonly Button expandSidebar;
+        private readonly TextBlock operation, detail, gameHint, runTime;
+        private readonly Ellipse statusDot;
+        private readonly TextBox batch, price, reserve;
+        private readonly Button create, attach, start, stopButton, openGame, close;
+        private readonly GameWindowHost gameHost;
+        private readonly DispatcherTimer poll, runTimeRefresh;
+        private readonly Stopwatch runClock = new Stopwatch();
         private List<DeviceInfo> known = new List<DeviceInfo>();
         private List<PlayerInstance> players = new List<PlayerInstance>();
         private FarmCard selection;
+        private FarmCard timedCard;
+        private string failureStage, failureScreenshot, screenshotError;
+        private readonly HashSet<FarmCard> currentOperations = new HashSet<FarmCard>();
         private readonly Dictionary<string, DateTime> advertisementCooldowns = new Dictionary<string, DateTime>();
         private CancellationTokenSource running;
         private HwndSource source;
-        private bool refreshing, loadingEditor, hotkey, closeAfterStop;
-        private int lastMetricPid;
-        private DateTime lastMetricTime;
-        private TimeSpan lastMetricCpu;
+        private string cardListKey;
+        private bool refreshing, loadingEditor, hotkey, closeAfterStop, closing, switching, pulsing;
 
         public MainWindow(BlueStacksService blue, DataStore store, ManagerSettings state)
         {
-            this.blue = blue; this.store = store; this.state = state;
-            Title = "Hay Day · Фермы";
-            Width = 1050; Height = 685; MinWidth = 880; MinHeight = 475;
+            this.blue = blue;
+            this.store = store;
+            this.state = state;
+            Title = "Hay Day Менеджер";
+            MinWidth = 600;
+            MinHeight = 400;
+            Rect work = SystemParameters.WorkArea;
+            Width = Math.Max(MinWidth, work.Width * 0.88);
+            Height = Math.Max(MinHeight, work.Height * 0.88);
+            Left = work.Left + (work.Width - Width) / 2;
+            Top = work.Top + (work.Height - Height) / 2;
+            WindowStartupLocation = WindowStartupLocation.Manual;
             Background = Theme.Canvas;
             FontFamily = new FontFamily("Segoe UI");
-            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            UseLayoutRounding = true;
 
             var root = new Grid();
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            sidebarColumn = new ColumnDefinition { Width = new GridLength(204) };
+            root.ColumnDefinitions.Add(sidebarColumn);
+            root.ColumnDefinitions.Add(new ColumnDefinition());
             Content = root;
 
-            var header = new Grid { Background = Theme.Dark };
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var title = new StackPanel { Margin = new Thickness(24, 14, 12, 16) };
-            title.Children.Add(Theme.Text("Фермы", 32, Theme.Paper, true));
-            headerDetails = Theme.Text("BlueStacks 5", 13, Theme.Brush("#B9C6BA"));
-            title.Children.Add(headerDetails);
-            header.Children.Add(title);
-            var mainActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 17, 0) };
-            Grid.SetColumn(mainActions, 1);
-            startAll = Theme.Button("Запустить все", Theme.Green, Theme.Paper, async delegate { await RunQueue(true); });
-            stopButton = Theme.Button("Стоп · F9", Theme.Red, Theme.Paper, delegate { Halt(); });
-            mainActions.Children.Add(startAll);
-            mainActions.Children.Add(stopButton);
-            header.Children.Add(mainActions);
-            root.Children.Add(header);
+            var rail = new Border { Background = Theme.Paper, BorderBrush = Theme.Line, BorderThickness = new Thickness(0, 0, 1, 0) };
+            var railContent = new Grid();
+            rail.Child = railContent;
+            root.Children.Add(rail);
 
-            var body = new Grid { Margin = new Thickness(21, 18, 21, 18) };
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(273) });
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            Grid.SetRow(body, 1);
-            root.Children.Add(body);
-            var left = new DockPanel();
-            var leftTop = new StackPanel();
-            DockPanel.SetDock(leftTop, Dock.Top);
-            leftTop.Children.Add(Theme.Text("Устройства", 21, Theme.Ink, true));
-            leftTop.Children.Add(Theme.Gap(10));
-            var inventoryButtons = new StackPanel { Orientation = Orientation.Horizontal };
-            inventoryButtons.Children.Add(Theme.Button("Создать", Theme.Shade, Theme.Ink, delegate { Do(blue.OpenManager); }));
+            sidebar = new DockPanel { Margin = new Thickness(10, 4, 10, 10) };
+            railContent.Children.Add(sidebar);
+            var accountHeader = new DockPanel { Margin = new Thickness(3, 0, 0, 8) };
+            var collapse = Theme.IconButton("M 10,3.5 L 5.5,8 10,12.5", "Свернуть список ферм", delegate { SetSidebar(false); });
+            DockPanel.SetDock(collapse, Dock.Right);
+            accountHeader.Children.Add(collapse);
+            accountHeader.Children.Add(Theme.Text("Фермы", 15, Theme.Ink, true));
+            DockPanel.SetDock(accountHeader, Dock.Top);
+            sidebar.Children.Add(accountHeader);
+
+            var manage = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+            create = Theme.Button("Создать", Theme.Shade, Theme.Ink, delegate { Do(blue.OpenManager); });
+            create.ToolTip = "Открыть менеджер экземпляров BlueStacks";
             attach = Theme.Button("Подключить", Theme.Shade, Theme.Ink, delegate { ShowAttachMenu(); });
-            inventoryButtons.Children.Add(attach);
-            leftTop.Children.Add(inventoryButtons);
-            leftTop.Children.Add(Theme.Gap(10));
-            left.Children.Add(leftTop);
-
-            var queueSettings = new StackPanel();
-            DockPanel.SetDock(queueSettings, Dock.Bottom);
-            queueSettings.Children.Add(Theme.Gap(12));
-            queueSettings.Children.Add(Theme.Text("Лимит окон Android", 13, Theme.Soft, true));
-            windowCap = new ComboBox
-            {
-                ItemsSource = Enumerable.Range(1, 8).ToArray(),
-                SelectedItem = state.ParallelLimit, Margin = new Thickness(0, 5, 0, 0), Padding = new Thickness(8)
-            };
-            windowCap.SelectionChanged += delegate
-            {
-                if (windowCap.SelectedItem == null) return;
-                state.ParallelLimit = (int)windowCap.SelectedItem;
-                Save();
-            };
-            queueSettings.Children.Add(windowCap);
-            left.Children.Add(queueSettings);
+            attach.ToolTip = "Добавить карточку для существующего экземпляра";
+            manage.Children.Add(create);
+            manage.Children.Add(attach);
+            DockPanel.SetDock(manage, Dock.Top);
+            sidebar.Children.Add(manage);
             cardList = new StackPanel();
-            left.Children.Add(new ScrollViewer { Content = cardList, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-            body.Children.Add(Theme.Card(left, Theme.Paper, 15, 15));
+            sidebar.Children.Add(new ScrollViewer { Content = cardList, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            expandSidebar = Theme.IconButton("M 6,3.5 L 10.5,8 6,12.5", "Развернуть список ферм", delegate { SetSidebar(true); });
+            expandSidebar.HorizontalAlignment = HorizontalAlignment.Center;
+            expandSidebar.VerticalAlignment = VerticalAlignment.Top;
+            expandSidebar.Margin = new Thickness(0, 4, 0, 0);
+            expandSidebar.Visibility = Visibility.Collapsed;
+            railContent.Children.Add(expandSidebar);
 
-            var main = new StackPanel();
-            var scroll = new ScrollViewer { Content = main, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            Grid.SetColumn(scroll, 2);
-            body.Children.Add(scroll);
-            var top = new StackPanel();
-            name = Theme.Text("Выбери устройство", 26, Theme.Ink, true);
-            hardware = Theme.Text("", 13, Theme.Soft);
-            top.Children.Add(name);
-            top.Children.Add(hardware);
-            top.Children.Add(Theme.Gap(9));
-            var playerActions = new WrapPanel();
-            openAndroid = Theme.Button("Открыть Android", Theme.Shade, Theme.Ink, delegate
-            {
-                Do(delegate
-                {
-                    FarmCard card = RequireCard();
-                    CheckCapacity(card.InstanceId);
-                    using (Process process = blue.Start(card.InstanceId)) { }
-                    SetStage(card, "Запуск Android", "");
-                });
-            });
-            openGame = Theme.Button("Открыть Hay Day", Theme.Shade, Theme.Ink, delegate
-            {
-                Do(delegate
-                {
-                    FarmCard card = RequireCard();
-                    CheckCapacity(card.InstanceId);
-                    blue.OpenGame(card.InstanceId);
-                    SetStage(card, "Запуск Hay Day", "");
-                });
-            });
-            inspect = Theme.Button("Проверить", Theme.Shade, Theme.Ink, async delegate { await Inspect(); });
-            close = Theme.Button("Закрыть окно", Theme.Shade, Theme.Ink, delegate
-            {
-                Do(delegate
-                {
-                    FarmCard card = RequireCard();
-                    if (!blue.RequestClose(card.InstanceId)) throw new CycleStop("Окно устройства закрыто или ещё загружается.");
-                    SetStage(card, "Закрытие Android", "");
-                });
-            });
-            foreach (Button button in new[] { openGame, close, openAndroid, inspect }) playerActions.Children.Add(button);
-            top.Children.Add(playerActions);
-            main.Children.Add(Theme.Card(top, Theme.Paper, 15, 15));
-            main.Children.Add(Theme.Gap(12));
+            var main = new Grid { Margin = new Thickness(10, 4, 10, 6) };
+            main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            main.RowDefinitions.Add(new RowDefinition());
+            main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetColumn(main, 1);
+            root.Children.Add(main);
 
-            var panel = new StackPanel();
-            operation = Theme.Text("Готово", 22, Theme.Ink, true);
-            detail = Theme.Text("", 13, Theme.Soft);
-            detail.Margin = new Thickness(0, 4, 0, 0);
-            panel.Children.Add(operation);
-            panel.Children.Add(detail);
-            var runButtons = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-            calibrate = Theme.Button("Калибровка", Theme.Shade, Theme.Ink, delegate { Do(OpenCalibration); });
-            start = Theme.Button("Старт с пустого поля", Theme.Green, Theme.Paper, async delegate { await RunQueue(false); });
-            resume = Theme.Button("Продолжить посевы", Theme.Shade, Theme.Ink, async delegate { await RunQueue(false, true); });
-            foreach (Button button in new[] { start, resume, calibrate }) runButtons.Children.Add(button);
-            panel.Children.Add(runButtons);
-            var infoRow = new Grid { Margin = new Thickness(0, 9, 0, 0) };
-            infoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            infoRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var notes = new StackPanel();
-            metric = Theme.Text("Нагрузка окна · —", 12, Theme.Soft);
-            calibrationInfo = Theme.Text("", 12, Theme.Soft);
-            notes.Children.Add(metric); notes.Children.Add(calibrationInfo);
-            infoRow.Children.Add(notes);
-            failureShot = Theme.Button("Снимок сбоя", Theme.RedLight, Theme.Red, delegate
-            {
-                Do(delegate
-                {
-                    string path = RequireCard().LastScreenshot;
-                    if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) throw new CycleStop("Снимок недоступен.");
-                    using (Process process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })) { }
-                });
-            });
-            Grid.SetColumn(failureShot, 1);
-            infoRow.Children.Add(failureShot);
-            panel.Children.Add(infoRow);
-            main.Children.Add(Theme.Card(panel, Theme.Paper, 15, 15));
-            main.Children.Add(Theme.Gap(12));
+            var toolbar = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            close = Theme.IconButton("M 4,4 L 12,12 M 12,4 L 4,12", "Закрыть экземпляр BlueStacks", delegate { Do(CloseSelected); });
+            close.Margin = new Thickness(6, 0, 0, 0);
+            DockPanel.SetDock(close, Dock.Right);
+            toolbar.Children.Add(close);
+            var controls = new StackPanel { Orientation = Orientation.Horizontal };
+            start = Theme.Button("Старт", Theme.Green, Theme.Dark, async delegate { await RunSelected(); });
+            stopButton = Theme.Button("Стоп", Theme.Red, Theme.Dark, delegate { Halt(); });
+            controls.Children.Add(start);
+            controls.Children.Add(stopButton);
+            runTime = Theme.Text("", 12, Theme.Soft);
+            runTime.FontFamily = new FontFamily("Consolas");
+            runTime.Margin = new Thickness(2, 0, 8, 0);
+            runTime.ToolTip = "Время работы фарма";
+            runTime.Visibility = Visibility.Collapsed;
+            AutomationProperties.SetHelpText(runTime, "Время работы фарма");
+            controls.Children.Add(runTime);
+            DockPanel.SetDock(controls, Dock.Left);
+            toolbar.Children.Add(controls);
 
-            var preferences = new StackPanel();
-            preferences.Children.Add(Theme.Text("Настройки карточки", 17, Theme.Ink, true));
-            preferences.Children.Add(Theme.Gap(7));
-            comment = new TextBox { MinHeight = 30, Padding = new Thickness(6), BorderBrush = Theme.Line };
-            var commentLabel = Theme.Text("Комментарий", 12, Theme.Soft);
-            preferences.Children.Add(commentLabel);
-            preferences.Children.Add(comment);
-            var fields = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-            batch = Numeric(fields, "Размер партии");
+            var status = new Grid { Margin = new Thickness(5, 0, 0, 0) };
+            status.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            status.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            status.ColumnDefinitions.Add(new ColumnDefinition());
+            statusDot = new Ellipse { Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0) };
+            status.Children.Add(statusDot);
+            operation = Theme.Text("", 12, Theme.Soft, true);
+            operation.TextWrapping = TextWrapping.NoWrap;
+            operation.TextTrimming = TextTrimming.CharacterEllipsis;
+            operation.MaxWidth = 225;
+            Grid.SetColumn(operation, 1);
+            status.Children.Add(operation);
+            detail = Theme.Text("", 12, Theme.Soft);
+            detail.TextWrapping = TextWrapping.NoWrap;
+            detail.TextTrimming = TextTrimming.CharacterEllipsis;
+            detail.Margin = new Thickness(9, 0, 0, 0);
+            Grid.SetColumn(detail, 2);
+            status.Children.Add(detail);
+            toolbar.Children.Add(status);
+            main.Children.Add(toolbar);
+
+            var screen = new Grid { Background = Theme.Dark, ClipToBounds = true };
+            Grid.SetRow(screen, 1);
+            main.Children.Add(screen);
+            gameHost = new GameWindowHost
+            {
+                Visibility = Visibility.Hidden,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            screen.Children.Add(gameHost);
+            LocationChanged += delegate { gameHost.Fit(); };
+            StateChanged += delegate { Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)gameHost.Fit); };
+            var placeholder = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            gameHint = Theme.Text("", 14, Theme.Soft);
+            gameHint.TextAlignment = TextAlignment.Center;
+            placeholder.Children.Add(gameHint);
+            openGame = Theme.Button(blue.PlayerPath == null ? "Скачать BlueStacks 5" : "Открыть Hay Day",
+                Theme.Shade, Theme.Ink, async delegate
+                {
+                    if (blue.PlayerPath == null)
+                        Do(() => { using (Process.Start(new ProcessStartInfo(BlueStacksDownload) { UseShellExecute = true })) { } });
+                    else await OpenFarm(selection);
+                });
+            openGame.HorizontalAlignment = HorizontalAlignment.Center;
+            openGame.Margin = new Thickness(0, 8, 0, 0);
+            placeholder.Children.Add(openGame);
+            screen.Children.Add(placeholder);
+            screen.SizeChanged += delegate
+            {
+                double height = Math.Min(screen.ActualHeight, screen.ActualWidth * 9 / 16);
+                gameHost.Width = height * 16 / 9;
+                gameHost.Height = height;
+            };
+
+            var fields = new WrapPanel { Margin = new Thickness(1, 7, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            reserve = Numeric(fields, "Запас пшеницы");
             price = Numeric(fields, "Цена партии, мон.");
-            reserve = Numeric(fields, "Запас до сбора");
-            wait = Numeric(fields, "Проверка созревания, с");
-            preferences.Children.Add(fields);
-            var checks = new WrapPanel { Margin = new Thickness(0, 9, 0, 0) };
-            advertise = new CheckBox { Content = "Бесплатное объявление", Margin = new Thickness(0, 0, 17, 0) };
-            useTestFarm = new CheckBox { Content = "Отдельная тестовая ферма", Margin = new Thickness(0, 0, 17, 0) };
-            repeat = new CheckBox { Content = "Повторять до остановки" };
-            checks.Children.Add(advertise); checks.Children.Add(useTestFarm); checks.Children.Add(repeat);
-            preferences.Children.Add(checks);
-            advertise.Click += delegate { SaveEditorQuietly(); };
-            useTestFarm.Click += delegate { SaveEditorQuietly(); UpdateButtons(); };
-            repeat.Click += delegate { SaveEditorQuietly(); };
-            foreach (TextBox textbox in new[] { comment, batch, price, reserve, wait })
-                textbox.LostKeyboardFocus += delegate { SaveEditorQuietly(); };
-            main.Children.Add(Theme.Card(preferences, Theme.Paper, 15, 15));
+            batch = Numeric(fields, "Размер партии");
+            foreach (TextBox field in new[] { reserve, price, batch })
+                field.LostKeyboardFocus += delegate { SaveEditorQuietly(); };
+            Grid.SetRow(fields, 2);
+            main.Children.Add(fields);
 
             SourceInitialized += delegate
             {
                 source = (HwndSource)PresentationSource.FromVisual(this);
                 source.AddHook(HotkeyHook);
+                int dark = 1;
+                DwmSetWindowAttribute(source.Handle, 20, ref dark, sizeof(int));
+                int caption = 0x001A1613;
+                DwmSetWindowAttribute(source.Handle, 35, ref caption, sizeof(int));
                 hotkey = RegisterHotKey(source.Handle, StopHotkeyId, 0x4000, StopKey);
-                if (!hotkey) stopButton.Content = "Стоп";
+                if (hotkey) stopButton.ToolTip = "Остановить фарм · F9";
             };
             Closing += delegate(object sender, System.ComponentModel.CancelEventArgs args)
             {
                 if (running != null) { args.Cancel = true; closeAfterStop = true; Halt(); return; }
+                if (switching) { args.Cancel = true; closeAfterStop = true; return; }
+                try { DetachGameWindow(); }
+                catch (Exception error) { args.Cancel = true; SetDetail(error.Message); return; }
+                closing = true;
                 SaveEditorQuietly();
                 if (source != null && hotkey) UnregisterHotKey(source.Handle, StopHotkeyId);
-                if (poll != null) poll.Stop();
+                poll.Stop();
             };
             poll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             poll.Tick += async delegate { await RefreshEnvironment(); };
-            Loaded += async delegate { await RefreshEnvironment(); poll.Start(); };
+            runTimeRefresh = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            runTimeRefresh.Tick += delegate { UpdateRunTime(); };
+            Loaded += async delegate
+            {
+                WindowState = WindowState.Maximized;
+                await RefreshEnvironment();
+                if (!closing) poll.Start();
+            };
             Select(state.Cards.FirstOrDefault());
+        }
+
+        private void SetSidebar(bool expanded)
+        {
+            sidebar.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            expandSidebar.Visibility = expanded ? Visibility.Collapsed : Visibility.Visible;
+            sidebarColumn.Width = new GridLength(expanded ? 204 : 40);
         }
 
         private static TextBox Numeric(Panel target, string label)
         {
-            var group = new StackPanel { MinWidth = 92, Margin = new Thickness(0, 0, 12, 0) };
+            var group = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 15, 0) };
             group.Children.Add(Theme.Text(label, 12, Theme.Soft));
-            var box = new TextBox { Width = 74, MinHeight = 27, Padding = new Thickness(5, 3, 5, 3), BorderBrush = Theme.Line, HorizontalAlignment = HorizontalAlignment.Left };
+            var box = new TextBox
+            {
+                Width = 54, MinHeight = 27, Margin = new Thickness(6, 0, 0, 0),
+                Padding = new Thickness(7, 3, 7, 3), VerticalContentAlignment = VerticalAlignment.Center,
+                BorderBrush = Theme.Line, Background = Theme.Paper,
+                Foreground = Theme.Ink, CaretBrush = Theme.Ink, SelectionBrush = Theme.Green, FontSize = 12
+            };
+            AutomationProperties.SetName(box, label);
             group.Children.Add(box);
             target.Children.Add(group);
             return box;
@@ -250,79 +259,62 @@ namespace FarmDesk
 
         private async Task RefreshEnvironment()
         {
-            if (refreshing) return;
+            if (refreshing || switching) return;
             refreshing = true;
             try
             {
                 var probe = await Task.Run(() => Tuple.Create(blue.ReadDevices(), blue.ReadPlayers()));
+                if (closing || switching) return;
                 known = probe.Item1;
                 players = probe.Item2;
-                headerDetails.Text = String.IsNullOrEmpty(blue.Version) ? "BlueStacks не обнаружен"
-                    : String.Format("BlueStacks {0} · окон Android {1}", blue.Version, players.Count(player => player.Handle != IntPtr.Zero));
-                DeviceInfo initialDevice = known.FirstOrDefault(device => device.Id == "Pie64")
-                    ?? (known.Count == 1 ? known[0] : null);
-                if (state.Cards.Count == 0 && initialDevice != null)
+                PlayerInstance open = players.Count == 1 ? players[0] : null;
+                if (state.Cards.Count == 0)
                 {
-                    FarmCard card = state.Attach(initialDevice.Id);
-                    Save();
-                    Select(card);
+                    DeviceInfo initial = known.FirstOrDefault(device => open != null && device.Id == open.InstanceId)
+                        ?? known.FirstOrDefault(device => device.Id == "Pie64")
+                        ?? (known.Count == 1 ? known[0] : null);
+                    if (initial != null)
+                    {
+                        FarmCard card = state.Attach(initial.Id);
+                        Save();
+                        Select(card);
+                    }
                 }
+                if (!poll.IsEnabled && open != null)
+                {
+                    FarmCard card = state.Cards.FirstOrDefault(item => item.InstanceId == open.InstanceId);
+                    if (card != null && !ReferenceEquals(card, selection)) Select(card);
+                }
+                if (selection != null && selection.LastOperation == "Закрываю Android" && Player(selection.InstanceId) == null)
+                    SetStage(selection, "Ферма закрыта", "");
                 DrawCards();
-                ShowCardMetadata();
-                SampleSelected();
+                ShowSelectedGame();
+                if (selection == null || !currentOperations.Contains(selection)) ShowOperation();
                 UpdateButtons();
             }
-            catch (Exception error) { detail.Text = error.Message; }
+            catch (Exception error) { SetDetail(error.Message); }
             finally { refreshing = false; }
         }
 
         private void DrawCards()
         {
+            string key = (running != null || switching ? "busy|" : "idle|") + String.Join("|", state.Cards.Select(card =>
+                card.InstanceId + ":" + ReferenceEquals(card, selection) + ":" + (Player(card.InstanceId) != null)));
+            if (key == cardListKey) return;
+            cardListKey = key;
             cardList.Children.Clear();
-            if (state.Cards.Count == 0)
-            {
-                cardList.Children.Add(Theme.Text("Подключи экземпляр BlueStacks.", 13, Theme.Soft));
-                return;
-            }
             foreach (FarmCard card in state.Cards)
             {
                 bool selected = ReferenceEquals(card, selection);
-                var label = new StackPanel { MinWidth = 191 };
-                label.Children.Add(Theme.Text(String.Format("#{0:00}  {1}", card.Number, card.InstanceId), 15, Theme.Ink, true));
-                var shortText = Theme.Text(String.IsNullOrWhiteSpace(card.Comment) ? Status(card) : card.Comment, 12, Theme.Soft);
-                shortText.TextTrimming = TextTrimming.CharacterEllipsis;
-                shortText.TextWrapping = TextWrapping.NoWrap;
-                label.Children.Add(shortText);
-                var badge = Theme.Text(Status(card) + " · " + (card.LastOperation ?? ""), 12, StatusColor(card), true);
-                badge.TextTrimming = TextTrimming.CharacterEllipsis;
-                badge.TextWrapping = TextWrapping.NoWrap;
-                label.Children.Add(badge);
-                FarmCard target = card;
-                var button = Theme.Button("", selected ? Theme.GreenLight : Theme.Canvas, Theme.Ink, delegate
-                {
-                    SaveEditorQuietly();
-                    Select(target);
-                });
-                button.Content = label;
-                button.Margin = new Thickness(0, 0, 0, 8);
+                string label = String.Format("#{0:00}  {1}", card.Number, card.InstanceId);
+                var button = Theme.Button(label, selected ? Theme.GreenLight : Theme.Shade, Theme.Ink,
+                    async delegate { await OpenFarm(card); });
+                button.Margin = new Thickness(0, 0, 0, 6);
                 button.HorizontalAlignment = HorizontalAlignment.Stretch;
+                button.IsEnabled = running == null && !switching;
+                button.ToolTip = card.Comment;
                 cardList.Children.Add(button);
             }
-        }
-
-        private Brush StatusColor(FarmCard card)
-        {
-            if ((card.LastOperation ?? "").StartsWith("Ошибка", StringComparison.Ordinal)
-                || card.LastOperation == "Остановлено") return Theme.Red;
-            return Player(card.InstanceId) != null ? Theme.Green : Theme.Soft;
-        }
-
-        private string Status(FarmCard card)
-        {
-            if (!known.Any(device => device.Id == card.InstanceId)) return "Устройство не найдено";
-            PlayerInstance player = Player(card.InstanceId);
-            if (player == null) return "Закрыто";
-            return player.Handle != IntPtr.Zero ? "Окно открыто" : "Загрузка Android";
         }
 
         private void Select(FarmCard card)
@@ -331,224 +323,308 @@ namespace FarmDesk
             loadingEditor = true;
             try
             {
-                comment.Text = card == null ? "" : card.Comment ?? "";
                 FarmOptions opts = card == null ? new FarmOptions() : card.Options;
                 batch.Text = opts.Batch.ToString(CultureInfo.InvariantCulture);
                 price.Text = opts.Price.ToString(CultureInfo.InvariantCulture);
                 reserve.Text = opts.Reserve.ToString(CultureInfo.InvariantCulture);
-                wait.Text = opts.WaitIntervalSeconds.ToString(CultureInfo.InvariantCulture);
-                advertise.IsChecked = opts.FreeAdvertisement;
-                useTestFarm.IsChecked = card != null && card.IsTestFarm;
-                repeat.IsChecked = card != null && card.RepeatUntilStopped;
             }
             finally { loadingEditor = false; }
-            ShowCardMetadata();
             ShowOperation();
+            ShowSelectedGame();
             DrawCards();
             UpdateButtons();
         }
 
-        private void ShowCardMetadata()
-        {
-            if (selection == null)
-            {
-                name.Text = "Выбери устройство"; hardware.Text = ""; calibrationInfo.Text = "";
-                return;
-            }
-            DeviceInfo device = known.FirstOrDefault(item => item.Id == selection.InstanceId);
-            name.Text = String.Format("#{0:00}  {1}", selection.Number, device == null ? selection.InstanceId : device.Id);
-            hardware.Text = device == null ? Status(selection) : String.Format("{0} · {1}×{2} · {3} FPS · {4} vCPU · {5} МиБ · создана {6:dd.MM.yyyy}",
-                Status(selection), device.Width, device.Height, device.Fps, device.Cores, device.RamMiB, selection.CreatedLocal);
-            int missing = ReadCalibration(selection).Missing(false).Length;
-            calibrationInfo.Text = missing == 0 ? "Калибровка готова" : "Калибровка · осталось " + missing + " элементов";
-        }
-
         private void ShowOperation()
         {
-            operation.Text = selection == null ? "Выбери карточку" : selection.LastOperation ?? "Готово";
-            detail.Text = selection == null ? "" : selection.LastDetail ?? "";
-            operation.Foreground = operation.Text == "Остановлено" || operation.Text.StartsWith("Ошибка", StringComparison.Ordinal)
-                ? Theme.Red : running != null || operation.Text == "Цикл завершён" || operation.Text == LiveCycle.FieldComplete
-                    || operation.Text == LiveCycle.HarvestComplete ? Theme.Green : Theme.Ink;
+            string label = selection == null ? "Выбери ферму" : Player(selection.InstanceId) != null ? "Ферма открыта" : "Ферма закрыта";
+            bool current = selection != null && currentOperations.Contains(selection);
+            if (current && !String.IsNullOrEmpty(selection.LastOperation)) label = selection.LastOperation;
+            bool failed = label.StartsWith("Ошибка", StringComparison.Ordinal);
+            bool active = (running != null || switching || label == "Закрываю Android") && !failed;
+            operation.Text = label;
+            operation.ToolTip = label;
+            statusDot.Fill = failed || label == "Остановлено" ? Theme.Red : active ? Theme.Green : Theme.Soft;
+            if (pulsing != active)
+            {
+                pulsing = active;
+                statusDot.BeginAnimation(OpacityProperty, active
+                    ? new DoubleAnimation(0.32, 1, TimeSpan.FromMilliseconds(620))
+                        { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever }
+                    : null);
+            }
+            SetDetail(current && !label.StartsWith("Цикл завершён", StringComparison.Ordinal) ? selection.LastDetail : "");
+            UpdateRunTime();
         }
 
-        private void SampleSelected()
+        private void UpdateRunTime()
         {
-            PlayerInstance player = selection == null ? null : Player(selection.InstanceId);
-            if (player == null) { metric.Text = "Нагрузка окна · —"; lastMetricPid = 0; return; }
-            try
-            {
-                using (Process process = Process.GetProcessById(player.ProcessId))
-                {
-                    var now = DateTime.UtcNow;
-                    TimeSpan cpu = process.TotalProcessorTime;
-                    string percent = lastMetricPid != player.ProcessId ? "—" : String.Format(CultureInfo.GetCultureInfo("ru-RU"), "{0:0.0}%",
-                        100 * (cpu - lastMetricCpu).TotalSeconds / Math.Max(0.01, (now - lastMetricTime).TotalSeconds) / Environment.ProcessorCount);
-                    metric.Text = String.Format("HD-Player · CPU {0} · рабочий набор {1:N0} МиБ", percent, process.WorkingSet64 / 1048576.0);
-                    lastMetricPid = player.ProcessId; lastMetricTime = now; lastMetricCpu = cpu;
-                }
-            }
-            catch { metric.Text = "Нагрузка окна недоступна"; }
+            bool visible = timedCard != null && ReferenceEquals(timedCard, selection);
+            runTime.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (!visible) return;
+            TimeSpan elapsed = runClock.Elapsed;
+            runTime.Text = String.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}:{2:00}",
+                (long)elapsed.TotalHours, elapsed.Minutes, elapsed.Seconds);
+        }
+
+        private void SetDetail(string text)
+        {
+            detail.Text = text ?? "";
+            detail.ToolTip = detail.Text.Length == 0 ? null : detail.Text;
         }
 
         private void UpdateButtons()
         {
-            bool idle = running == null;
+            bool idle = running == null && !switching;
             bool exists = selection != null;
-            bool player = exists && Player(selection.InstanceId) != null;
-            start.IsEnabled = resume.IsEnabled = idle && exists && selection.IsTestFarm;
-            startAll.IsEnabled = idle && state.Cards.Any(card => card.IsTestFarm);
-            stopButton.IsEnabled = !idle;
-            windowCap.IsEnabled = idle;
-            batch.IsEnabled = price.IsEnabled = reserve.IsEnabled = wait.IsEnabled = advertise.IsEnabled = idle && exists;
-            calibrate.IsEnabled = idle && exists;
-            openAndroid.IsEnabled = idle && exists;
-            openGame.IsEnabled = idle && exists;
+            PlayerInstance selectedPlayer = exists ? Player(selection.InstanceId) : null;
+            bool player = selectedPlayer != null && selectedPlayer.Handle != IntPtr.Zero;
+            bool blueStacksInstalled = blue.PlayerPath != null;
+            create.IsEnabled = attach.IsEnabled = idle && blueStacksInstalled;
+            start.IsEnabled = idle && exists && blueStacksInstalled;
+            stopButton.IsEnabled = running != null;
+            batch.IsEnabled = price.IsEnabled = reserve.IsEnabled = idle && exists;
+            openGame.IsEnabled = idle && (exists || !blueStacksInstalled);
             close.IsEnabled = idle && player;
-            inspect.IsEnabled = idle && player;
-            useTestFarm.IsEnabled = idle && exists;
-            repeat.IsEnabled = idle && exists;
-            failureShot.Visibility = exists && !String.IsNullOrEmpty(selection.LastScreenshot)
-                ? Visibility.Visible : Visibility.Collapsed;
+            close.Visibility = player ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void ShowAttachMenu()
         {
-            var menu = new ContextMenu { PlacementTarget = attach };
-            foreach (DeviceInfo device in known)
+            var menu = new ContextMenu { PlacementTarget = attach, Background = Theme.Paper, Foreground = Theme.Ink, BorderBrush = Theme.Line };
+            foreach (DeviceInfo device in known.Where(item => state.Cards.All(card => card.InstanceId != item.Id)))
             {
                 DeviceInfo target = device;
-                var item = new MenuItem { Header = String.Format("{0} · {1}", device.Id, device.Name) };
-                item.Click += delegate { Do(delegate { SaveEditorQuietly(); Select(state.Attach(target.Id)); Save(); }); };
+                var item = new MenuItem { Header = String.Format("{0} · {1}", device.Id, device.Name), Foreground = Theme.Ink };
+                item.Click += delegate { Do(delegate
+                {
+                    if (running != null || switching) return;
+                    SaveEditor();
+                    FarmCard card = state.Attach(target.Id);
+                    Save();
+                    if (selection == null) Select(card);
+                    else DrawCards();
+                }); };
                 menu.Items.Add(item);
             }
-            if (menu.Items.Count == 0) menu.Items.Add(new MenuItem { Header = "Экземпляров нет", IsEnabled = false });
+            if (menu.Items.Count == 0)
+                menu.Items.Add(new MenuItem { Header = "Нет новых экземпляров", IsEnabled = false });
             menu.IsOpen = true;
         }
 
-        private void OpenCalibration()
+        private void ShowSelectedGame()
         {
-            FarmCard card = RequireCard();
-            new CalibrationWindow(this, store, card.InstanceId,
-                () => blue.ReadPlayers().FirstOrDefault(player => player.InstanceId == card.InstanceId)).ShowDialog();
-            ShowCardMetadata();
+            if (!IsLoaded || closing) return;
+            PlayerInstance player = selection == null ? null : Player(selection.InstanceId);
+            if (!switching) ShowGameWindow(player);
         }
 
-        private FarmCalibration ReadCalibration(FarmCard card)
+        private void ShowGameWindow(PlayerInstance player)
         {
-            var profile = store.Read<FarmCalibration>(Path.Combine(store.DeviceFolder(card.InstanceId), "calibration.json"))
-                ?? new FarmCalibration();
-            profile.Normalize();
-            return profile;
+            if (!IsLoaded || closing) return;
+            try
+            {
+                PlayerInstance docked = gameHost.Player;
+                if (docked != null && (player == null || docked.Handle != player.Handle)) DetachGameWindow();
+                if (player != null && player.Handle != IntPtr.Zero)
+                {
+                    gameHost.Visibility = Visibility.Visible;
+                    if (gameHost.Attach(player))
+                    {
+                        if (gameHost.Player != docked) blue.SetEmbeddedPlayer(gameHost.Player);
+                        gameHint.Visibility = openGame.Visibility = Visibility.Collapsed;
+                        return;
+                    }
+                }
+                gameHint.Text = blue.PlayerPath == null ? "BlueStacks 5 не найден. Установи его и перезапусти менеджер."
+                    : switching ? "Переключаю ферму…" : selection == null ? "Выбери карточку фермы"
+                    : player == null ? "" : "Подключаю экран Android…";
+            }
+            catch (Exception error) { gameHint.Text = "Экран Android недоступен · " + error.Message; }
+            gameHint.Visibility = gameHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            openGame.Visibility = (blue.PlayerPath == null || selection != null && player == null) && !switching
+                ? Visibility.Visible : Visibility.Collapsed;
+            gameHost.Visibility = Visibility.Hidden;
         }
 
-        private async Task Inspect()
+        private void DetachGameWindow()
+        {
+            gameHost.Detach();
+            blue.SetEmbeddedPlayer(null);
+        }
+
+        private async Task OpenFarm(FarmCard card)
+        {
+            if (card == null || running != null || switching) return;
+            try { SaveEditor(); }
+            catch (Exception error) { SetDetail(error.Message); return; }
+            switching = true;
+            Select(card);
+            try
+            {
+                PlayerInstance player = await EnsureGame(card, CancellationToken.None);
+                ShowGameWindow(player);
+                SetStage(card, "Ферма открыта", "");
+            }
+            catch (Exception error) { SetStage(card, "Ошибка открытия", error.Message); }
+            finally
+            {
+                switching = false;
+                DrawCards();
+                UpdateButtons();
+                ShowOperation();
+            }
+            if (closeAfterStop) Close();
+            else await RefreshEnvironment();
+        }
+
+        private async Task<PlayerInstance> EnsureGame(FarmCard card, CancellationToken token)
+        {
+            List<PlayerInstance> open = await Task.Run(() => blue.ReadPlayers(), token);
+            if (open.Count > 1) throw new CycleStop("Закрой лишние окна BlueStacks. Менеджер работает с одним экземпляром.");
+            PlayerInstance previous = open.SingleOrDefault();
+            if (previous != null && previous.InstanceId != card.InstanceId)
+            {
+                if (previous.InstanceId == null || !state.Cards.Any(item => item.InstanceId == previous.InstanceId))
+                    throw new CycleStop("Закрой открытый экземпляр BlueStacks перед переключением.");
+                SetStage(card, "Закрываю предыдущую ферму", "");
+                ShowGameWindow(null);
+                if (!blue.RequestClose(previous.InstanceId))
+                    throw new CycleStop("Не удалось закрыть предыдущий экземпляр. Попробуй закрыть его в BlueStacks.");
+                for (int attempt = 0; attempt < 120; attempt++)
+                {
+                    await Task.Delay(500, token);
+                    if (!await Task.Run(() => blue.ReadPlayers().Any(player => player.ProcessId == previous.ProcessId), token))
+                    {
+                        previous = null;
+                        break;
+                    }
+                    if (attempt == 9)
+                        SetStage(card, "Ожидаю закрытия", "Если BlueStacks показал диалог, подтверди закрытие.");
+                }
+                if (previous != null) throw new CycleStop("BlueStacks не подтвердил закрытие предыдущего экземпляра.");
+            }
+            open = await Task.Run(() => blue.ReadPlayers(), token);
+            if (open.Count > 1 || open.Any(player => player.InstanceId != card.InstanceId))
+                throw new CycleStop("Обнаружено другое окно BlueStacks. Закрой его перед открытием фермы.");
+            PlayerInstance existing = open.SingleOrDefault();
+            if (existing != null && existing.Handle != IntPtr.Zero)
+                return existing;
+            SetStage(card, "Открываю ферму", "");
+            if (existing == null) blue.OpenGame(card.InstanceId);
+            return await WaitForPlayer(card.InstanceId, token);
+        }
+
+        private void CloseSelected()
         {
             FarmCard card = selection;
-            if (card == null) return;
-            try
-            {
-                SetStage(card, "Проверка установки", "");
-                string response = await Task.Run(() => blue.Inspect(card.InstanceId, CancellationToken.None));
-                SetStage(card, "Установка проверена", response);
-            }
-            catch (Exception error) { SetStage(card, "Ошибка проверки", error.Message); }
+            if (card == null || running != null || switching) return;
+            if (!blue.RequestClose(card.InstanceId)) throw new CycleStop("Окно экземпляра закрыто или ещё загружается.");
+            SetStage(card, "Закрываю Android", "");
+            UpdateButtons();
         }
 
-        private async Task RunQueue(bool all, bool resumeCrops = false)
+        private async Task RunSelected()
         {
-            if (running != null || selection == null) return;
+            if (running != null || switching || selection == null) return;
+            FarmCard card = selection;
             try { SaveEditor(); }
-            catch (Exception error) { Do(delegate { throw new CycleStop(error.Message); }); return; }
-            FarmCard[] jobs = (all ? state.Cards : new List<FarmCard> { selection }).Where(card => card.IsTestFarm).ToArray();
-            if (jobs.Length == 0) return;
-            var pending = new Queue<FarmCard>(jobs);
-            var attempted = new HashSet<string>(StringComparer.Ordinal);
-            FarmCard active = null;
+            catch (Exception error) { SetDetail(error.Message); return; }
             running = new CancellationTokenSource();
             CancellationToken token = running.Token;
+            timedCard = card;
+            failureStage = failureScreenshot = screenshotError = null;
+            runClock.Restart();
+            runTimeRefresh.Start();
             try
             {
+                DrawCards();
                 UpdateButtons();
-                foreach (FarmCard card in jobs) SetStage(card, "В очереди", "");
-                while (pending.Count != 0)
+                SetStage(card, "Запускаю фарм", "");
+                var detectedProfiles = new Dictionary<string, FarmCalibration>(StringComparer.Ordinal);
+                using (var vision = new ObjectVision())
                 {
-                    token.ThrowIfCancellationRequested();
-                    active = pending.Dequeue();
-                    Select(active);
-                    bool first = attempted.Add(active.InstanceId);
-                    await RunLive(active, token, first && !resumeCrops, first && resumeCrops);
-
-                    bool shouldRepeat = active.RepeatUntilStopped;
-                    if (shouldRepeat) pending.Enqueue(active);
-                    if (pending.Count != 0)
+                    bool first = true;
+                    int? siloCapacity = null;
+                    while (true)
                     {
                         token.ThrowIfCancellationRequested();
-                        FarmCard next = pending.Peek();
-                        if (!ReferenceEquals(active, next))
-                        {
-                            if (WantsSequential(next.InstanceId)) await CloseForNext(active, token);
-                            if (shouldRepeat) SetStage(active, "В очереди", active.LastDetail);
-                        }
+                        siloCapacity = await RunLive(card, token, first, detectedProfiles, vision, siloCapacity);
+                        first = false;
                     }
-                    active = null;
                 }
             }
-            catch (OperationCanceledException)
-            {
-                if (active != null) SetStage(active, "Остановлено", "");
-                foreach (FarmCard card in pending.Where(card => !ReferenceEquals(card, active)))
-                    SetStage(card, "Остановлено", "");
-            }
+            catch (OperationCanceledException) { SetStage(card, "Остановлено", ""); }
             catch (Exception error)
             {
-                if (active != null) SetStage(active, "Ошибка цикла", error.Message);
-                else detail.Text = error.Message;
-                foreach (FarmCard card in pending.Where(card => !ReferenceEquals(card, active)))
-                    SetStage(card, "Ожидает запуска", "Предыдущий цикл остановился.");
+                runClock.Stop();
+                string message = error.Message;
+                try
+                {
+                    store.AppendCycleError(card.InstanceId, failureStage ?? card.LastOperation, runClock.Elapsed,
+                        error, failureScreenshot, screenshotError);
+                }
+                catch (Exception logError) { message += " Журнал не записан. " + logError.Message; }
+                SetStage(card, "Ошибка цикла", message);
             }
             finally
             {
+                runClock.Stop();
+                runTimeRefresh.Stop();
                 running.Dispose();
                 running = null;
+                DrawCards();
                 UpdateButtons();
                 ShowOperation();
                 if (closeAfterStop) Close();
             }
         }
 
-        private async Task RunLive(FarmCard card, CancellationToken token, bool requireEmptyStart, bool sellPlantedOnResume)
+        private async Task<int?> RunLive(FarmCard card, CancellationToken token, bool first,
+            Dictionary<string, FarmCalibration> detectedProfiles, ObjectVision vision, int? siloCapacity)
         {
-            FarmCalibration profile = ReadCalibration(card);
-            string[] missing = profile.Missing(false);
-            if (missing.Length != 0) throw new CycleStop("Нужна калибровка · " + String.Join(", ", missing.Take(6)) + ".");
-            if (card.RepeatUntilStopped && !profile.Markers.ContainsKey("shopClose"))
-                throw new CycleStop("Для повторения отметь кнопку закрытия киоска в калибровке.");
+            FarmCalibration profile;
+            if (!detectedProfiles.TryGetValue(card.InstanceId, out profile)) profile = DataStore.ReadDefaultCalibration();
+            bool detectField = profile.Plots.Count == 0;
+            string[] missing = profile.MissingForRun(repeat: true, requireField: !detectField);
+            if (missing.Length != 0) throw new CycleStop("Не хватает образцов распознавания. " + String.Join(", ", missing.Take(6)) + ".");
             FarmOptions options = card.Options.Copy();
-            LiveCycle.ValidateOptions(options, profile.PlotPoints().Length, false);
-            CheckCapacity(card.InstanceId);
-            SetStage(card, "Открываю ферму", "");
-            PlayerInstance player = await Task.Run(() => blue.ReadPlayers()
-                .FirstOrDefault(item => item.InstanceId == card.InstanceId && item.Handle != IntPtr.Zero), token);
-            if (player == null)
-            {
-                blue.OpenGame(card.InstanceId);
-                player = await WaitForPlayer(card.InstanceId, token);
-            }
-            var surface = new DesktopSurface(player);
+            int plotCount = profile.PlotPoints().Length;
+            options.Reserve = Math.Max(options.Reserve, plotCount);
+            options.Validate(plotCount);
+            bool started = Player(card.InstanceId) == null;
+            PlayerInstance player = await EnsureGame(card, token);
+            ShowGameWindow(player);
+            var surface = new DesktopSurface(player, this.source == null ? IntPtr.Zero : this.source.Handle);
             await surface.ActivateAsync(token);
             VisualRegion viewport = await Task.Run(() => surface.DetectGameViewport(profile), token);
+            if (viewport == null && first)
+            {
+                if (!started) blue.OpenGame(card.InstanceId);
+                for (int attempt = 0; viewport == null && attempt < 50; attempt++)
+                {
+                    await Task.Delay(800, token);
+                    viewport = await Task.Run(() => surface.DetectGameViewport(profile), token);
+                }
+            }
             if (viewport == null) throw new CycleStop("Не найдена игровая область BlueStacks. Покажи экран фермы целиком.");
             profile.Viewport = viewport;
             var ocr = new NumberReader();
             DateTime nextAdvertisement;
             advertisementCooldowns.TryGetValue(card.InstanceId, out nextAdvertisement);
-            using (var cycle = new LiveCycle(surface, profile, options, ocr, token, operation =>
-                PostStage(card, operation), false, nextAdvertisement))
+            using (var cycle = new LiveCycle(surface, profile, options, ocr, vision, token, (operation, snapshot) =>
+                PostStage(card, operation, snapshot, token), nextAdvertisement))
             {
+                cycle.SiloCapacity = siloCapacity;
                 try
                 {
-                    CycleResult result = await Task.Run(() => cycle.RunAsync(requireEmptyStart, sellPlantedOnResume), token);
+                    bool empty = false;
+                    if (first)
+                    {
+                        empty = await InspectInitialField(cycle, surface, profile.Viewport, card.InstanceId, false, detectField, token);
+                        if (detectField) detectedProfiles[card.InstanceId] = profile;
+                    }
+                    CycleResult result = await Task.Run(() => cycle.RunAsync(first && !empty), token);
                     string summary = String.Format(CultureInfo.GetCultureInfo("ru-RU"),
                             "Посев {0} · сбор {1} · пересев {2} · выставлено {3} шт. · партий {4} по {5} мон. · остаток {6} · {7:0.0} с",
                             result.Sown, result.Harvested, result.Replanted, result.Listed, result.Listings, options.Price,
@@ -556,16 +632,67 @@ namespace FarmDesk
                             result.Duration.TotalSeconds)
                             + (result.CollectedSales == 0 ? "" : " · получены монеты из ячеек " + result.CollectedSales)
                             + (result.Advertised ? " · бесплатное объявление" : "");
+                    card.LastCycleSummary = summary;
                     SetStage(card, result.FinalStatus, summary);
+                    return cycle.SiloCapacity;
                 }
                 catch (OperationCanceledException) { throw; }
                 catch
                 {
-                    using (WorkBitmap last = cycle.LastScreen()) if (last != null) KeepFailure(card, last);
+                    runClock.Stop();
+                    failureStage = cycle.CurrentStage;
+                    try
+                    {
+                        using (WorkBitmap last = cycle.LastScreen())
+                            if (last != null) card.LastScreenshot = failureScreenshot = store.SaveScreenshot(card.InstanceId, last);
+                    }
+                    catch (Exception captureError) { screenshotError = captureError.Message; }
                     throw;
                 }
                 finally { advertisementCooldowns[card.InstanceId] = cycle.NextAdvertisementUtc; }
             }
+        }
+
+        private async Task<bool> InspectInitialField(LiveCycle cycle, DesktopSurface surface, VisualRegion viewport,
+            string instance, bool shared, bool automatic, CancellationToken token)
+        {
+            ZoomControl control = shared || automatic ? blue.ReadZoomControl() : ZoomControl.None;
+            bool restoreControls = false;
+            Func<Task> zoomOut = null;
+            if (control != ZoomControl.None)
+                zoomOut = async delegate
+                {
+                    if (blue.ReadGameControlsEnabled(instance) == false)
+                    {
+                        if (!blue.HasGameControlsShortcut())
+                            throw new CycleStop("Управление BlueStacks выключено. Включи его или верни сочетание Ctrl + Shift + F10.");
+                        restoreControls = true;
+                        await SetGameControls(surface, instance, true, token).ConfigureAwait(false);
+                    }
+                    await surface.ZoomOutAsync(viewport, control, automatic ? 2 : 1, token).ConfigureAwait(false);
+                };
+
+            bool empty = false;
+            ExceptionDispatchInfo failure = null;
+            try { empty = await Task.Run(() => cycle.InspectInitialFieldAsync(shared, zoomOut, automatic), token); }
+            catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }
+
+            if (restoreControls && blue.ReadGameControlsEnabled(instance) == true)
+                await SetGameControls(surface, instance, false, CancellationToken.None);
+            if (failure != null) failure.Throw();
+            return empty;
+        }
+
+        private async Task SetGameControls(DesktopSurface surface, string instance, bool enabled, CancellationToken token)
+        {
+            await surface.ToggleGameControlsAsync(token).ConfigureAwait(false);
+            for (int check = 0; check < 12; check++)
+            {
+                if (blue.ReadGameControlsEnabled(instance) == enabled) return;
+                await Task.Delay(125, token).ConfigureAwait(false);
+            }
+            throw new CycleStop(enabled ? "BlueStacks не подтвердил включение управления для отдаления камеры." :
+                "BlueStacks не подтвердил возврат исходного состояния управления.");
         }
 
         private async Task<PlayerInstance> WaitForPlayer(string instance, CancellationToken token)
@@ -581,33 +708,22 @@ namespace FarmDesk
             throw new CycleStop("BlueStacks не открыл окно выбранного экземпляра.");
         }
 
-        private async Task CloseForNext(FarmCard card, CancellationToken token)
+        private void PostStage(FarmCard card, string stateText, WorkBitmap frame, CancellationToken token)
         {
-            string finalStatus = card.LastOperation, finalDetail = card.LastDetail;
-            SetStage(card, "Закрываю Android для следующей фермы", finalDetail);
-            if (!blue.RequestClose(card.InstanceId)) { SetStage(card, finalStatus, finalDetail); return; }
-            for (int attempt = 0; attempt < 240; attempt++)
-            {
-                await Task.Delay(500, token);
-                bool exists = await Task.Run(() => blue.ReadPlayers().Any(player => player.InstanceId == card.InstanceId));
-                if (!exists) { SetStage(card, finalStatus, finalDetail); return; }
-                if (attempt == 15) SetStage(card, "Ожидаю закрытия Android",
-                    "Если BlueStacks показал диалог, подтверди штатное закрытие. Очередь продолжится автоматически.");
-            }
-            throw new CycleStop("BlueStacks ждёт штатного закрытия. Заверши закрытие окна и запусти очередь повторно.");
-        }
-
-        private void KeepFailure(FarmCard card, WorkBitmap frame)
-        {
-            card.LastScreenshot = store.SaveScreenshot(card.InstanceId, frame);
-        }
-
-        private void PostStage(FarmCard card, string stateText)
-        {
+            WorkBitmap snapshot = frame == null ? null : (WorkBitmap)frame.Clone();
             Dispatcher.BeginInvoke(DispatcherPriority.Normal, (Action)delegate
             {
-                if (running == null || running.IsCancellationRequested) return;
-                SetStage(card, stateText, "");
+                using (snapshot)
+                {
+                    if (running == null || token.IsCancellationRequested) return;
+                    string detail = "";
+                    if (snapshot != null)
+                    {
+                        try { card.LastScreenshot = store.SaveScreenshot(card.InstanceId, snapshot); }
+                        catch (Exception error) { detail = "Снимок не сохранён. " + error.Message; }
+                    }
+                    SetStage(card, stateText, detail);
+                }
             });
         }
 
@@ -622,34 +738,11 @@ namespace FarmDesk
             return IntPtr.Zero;
         }
 
-        private bool WantsSequential(string next)
-        {
-            List<PlayerInstance> current = blue.ReadPlayers();
-            if (current.Any(player => player.InstanceId == next)) return false;
-            DeviceInfo device = known.FirstOrDefault(item => item.Id == next);
-            return current.Count >= state.ParallelLimit || (current.Count > 0 && device != null && FreeMegabytes() < RequiredMegabytes(device));
-        }
-
-        private void CheckCapacity(string id)
-        {
-            List<PlayerInstance> current = blue.ReadPlayers();
-            if (current.Any(player => player.InstanceId == id)) return;
-            if (current.Count >= state.ParallelLimit) throw new CycleStop("Достигнут лимит окон Android. Закрой открытый экземпляр или измени лимит.");
-            DeviceInfo device = known.FirstOrDefault(item => item.Id == id);
-            if (current.Count > 0 && device != null && FreeMegabytes() < RequiredMegabytes(device))
-                throw new CycleStop("Для второго окна сейчас мало свободной памяти.");
-        }
-
         private PlayerInstance Player(string id) { return players.FirstOrDefault(player => player.InstanceId == id); }
-
-        private FarmCard RequireCard()
-        {
-            if (selection == null) throw new CycleStop("Выбери карточку устройства.");
-            return selection;
-        }
 
         private void SetStage(FarmCard device, string value, string more)
         {
+            currentOperations.Add(device);
             device.LastOperation = value;
             device.LastDetail = more ?? "";
             device.LastUpdateUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
@@ -661,25 +754,21 @@ namespace FarmDesk
         private void SaveEditor()
         {
             if (loadingEditor || selection == null) return;
-            FarmOptions options = new FarmOptions
-            {
-                Batch = Parse(batch.Text, "Размер партии"), Price = Parse(price.Text, "Цена"),
-                Reserve = Parse(reserve.Text, "Запас"),
-                FreeAdvertisement = advertise.IsChecked == true
-            };
-            options.WaitIntervalSeconds = Parse(wait.Text, "Интервал");
-            LiveCycle.ValidateOptions(options, 1, false);
-            selection.IsTestFarm = useTestFarm.IsChecked == true;
-            selection.RepeatUntilStopped = repeat.IsChecked == true;
+            FarmOptions options = selection.Options.Copy();
+            options.Batch = Parse(batch.Text, "Размер партии");
+            options.Price = Parse(price.Text, "Цена партии");
+            options.Reserve = Parse(reserve.Text, "Запас");
+            options.Validate(1);
+            if (options.Batch == selection.Options.Batch && options.Price == selection.Options.Price &&
+                options.Reserve == selection.Options.Reserve) return;
             selection.Options = options;
-            selection.Comment = (comment.Text ?? "").Trim();
             Save();
         }
 
         private void SaveEditorQuietly()
         {
             try { SaveEditor(); }
-            catch (Exception error) { detail.Text = error.Message; }
+            catch (Exception error) { SetDetail(error.Message); }
         }
 
         private static int Parse(string text, string label)
@@ -701,25 +790,11 @@ namespace FarmDesk
             catch (Exception error)
             {
                 if (selection != null) SetStage(selection, "Ошибка", error.Message);
-                else detail.Text = error.Message;
+                else SetDetail(error.Message);
             }
         }
 
-        private static ulong FreeMegabytes()
-        {
-            var memory = new MemoryInfo { Length = (uint)Marshal.SizeOf(typeof(MemoryInfo)) };
-            return GlobalMemoryStatusEx(ref memory) ? memory.Available / 1048576 : 0;
-        }
-
-        private static ulong RequiredMegabytes(DeviceInfo device) { return (ulong)Math.Max(0, device.RamMiB) + 1536UL; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MemoryInfo
-        {
-            public uint Length, Load;
-            public ulong Total, Available, Pagefile, AvailablePagefile, Virtual, AvailableVirtual, AvailableExtendedVirtual;
-        }
-        [DllImport("kernel32.dll")] private static extern bool GlobalMemoryStatusEx(ref MemoryInfo info);
+        [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
         [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
         [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hwnd, int id);
     }

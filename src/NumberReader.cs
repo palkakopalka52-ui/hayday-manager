@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -17,8 +18,8 @@ namespace FarmDesk
     internal sealed class NumberReader
     {
         private const int CropPadding = 12;
-        private static readonly int[] ContextHeights = { 24, 42, 48 };
-        private static readonly int[] QuantityContextHeights = { 24, 30, 42, 48 };
+        private static readonly int[] ContextHeights = { 24, 30, 42, 48 };
+        private static readonly int[] QuantityContextHeights = { 18, 24, 30, 42, 48 };
         private static readonly int[] CapacityScales = { 2, 3, 4 };
         private OcrEngine engine;
 
@@ -46,16 +47,16 @@ namespace FarmDesk
             if (area.Width > 360 || area.Height > 180)
                 throw new CycleStop("Выдели только строку заполненности силоса.");
 
-            Tuple<int, int> capacity = null;
-            if (TryCapacityScales(screenshot, area, false, stop, ref capacity)) return capacity;
-            if (TryCapacityScales(screenshot, area, true, stop, ref capacity)) return capacity;
+            Tuple<int, int> capacity;
+            if (TryCapacityScales(screenshot, area, false, stop, out capacity)) return capacity;
+            if (TryCapacityScales(screenshot, area, true, stop, out capacity)) return capacity;
             throw new CycleStop("Не удалось подтвердить заполненность силоса.");
         }
 
         private bool TryCapacityScales(Bitmap screenshot, Rectangle area, bool whiteFill,
-            CancellationToken stop, ref Tuple<int, int> capacity)
+            CancellationToken stop, out Tuple<int, int> capacity)
         {
-            int readings = 0;
+            var readings = new List<Tuple<int, int>>();
             foreach (int scale in CapacityScales)
             {
                 stop.ThrowIfCancellationRequested();
@@ -63,16 +64,15 @@ namespace FarmDesk
                 using (Bitmap ink = IsolateDigits(enlarged, whiteFill))
                 {
                     int used, maximum;
-                    if (!TryCapacity(RecognizeBitmap(ink, stop), out used, out maximum)) continue;
-                    if (maximum == 0 || used > maximum)
-                        throw new CycleStop("Заполненность силоса превышает допустимое значение.");
-                    if (capacity != null && (capacity.Item1 != used || capacity.Item2 != maximum))
-                        throw new CycleStop("Показания заполненности силоса неоднозначны.");
-                    capacity = Tuple.Create(used, maximum);
-                    readings++;
+                    if (TryCapacity(RecognizeBitmap(ink, stop), out used, out maximum) &&
+                        maximum > 0 && used <= maximum)
+                        readings.Add(Tuple.Create(used, maximum));
                 }
             }
-            return readings >= 2;
+            // A single OCR reading can gain a digit. Require agreement across scales.
+            capacity = readings.GroupBy(reading => reading)
+                .Where(group => group.Count() >= 2).Select(group => group.Key).SingleOrDefault();
+            return capacity != null;
         }
 
         private static bool TryCapacity(string text, out int used, out int maximum)
@@ -127,18 +127,20 @@ namespace FarmDesk
                 // Windows OCR can drop isolated digits or interpret them as letters. Only
                 // parse text between recognized context markers, with agreement at two scales.
                 string pattern = whiteFill ? @"^73\s*(.+?)\s*58$" : @"^Value\s+(.+?)\s+Units$";
-                int readings = 0;
+                var readings = new List<int>();
                 foreach (int height in quantity ? QuantityContextHeights : ContextHeights)
                 using (Bitmap page = WithTextContext(ink, area, height, whiteFill))
                 {
                     Match match = Regex.Match(RecognizeBitmap(page, stop), pattern);
                     int candidate;
-                    if (!match.Success || !TryNumber(match.Groups[1].Value.Trim(), quantity, out candidate)) continue;
-                    if (readings != 0 && value != candidate) throw new CycleStop("Показания счётчика неоднозначны.");
-                    value = candidate;
-                    readings++;
+                    if (match.Success && TryNumber(match.Groups[1].Value.Trim(), quantity, out candidate))
+                        readings.Add(candidate);
                 }
-                return readings >= 2;
+                int[] confirmed = readings.GroupBy(reading => reading)
+                    .Where(group => group.Count() >= 2).Select(group => group.Key).ToArray();
+                if (confirmed.Length != 1) return false;
+                value = confirmed[0];
+                return true;
             }
         }
 

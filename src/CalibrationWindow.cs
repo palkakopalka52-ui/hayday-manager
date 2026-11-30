@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,9 +21,12 @@ namespace FarmDesk
         private const int GripBoxSize = 19;
         private readonly DataStore store;
         private readonly Func<PlayerInstance> player;
-        private readonly string path;
+        private readonly string path, draftPath;
+        private readonly bool repeat;
         private readonly FarmCalibration calibration;
-        private readonly ComboBox role;
+        private readonly ComboBox section, role;
+        private readonly CheckBox advanced;
+        private readonly Button undo, apply;
         private readonly StackPanel areaSettings;
         private readonly TextBox areaStep;
         private readonly List<VisualRegion> areaDraft = new List<VisualRegion>();
@@ -37,12 +39,15 @@ namespace FarmDesk
         private bool raw, selecting, working;
         private WpfPoint origin;
 
-        public CalibrationWindow(Window owner, DataStore store, string instance, Func<PlayerInstance> player)
+        public CalibrationWindow(Window owner, DataStore store, string instance, bool repeat, Func<PlayerInstance> player)
         {
             this.store = store;
             this.player = player;
-            path = Path.Combine(store.DeviceFolder(instance), "calibration.json");
-            calibration = store.Read<FarmCalibration>(path) ?? new FarmCalibration();
+            this.repeat = repeat;
+            path = store.CalibrationPath(instance);
+            draftPath = store.CalibrationDraftPath(instance);
+            calibration = store.Read<FarmCalibration>(draftPath) ?? store.Read<FarmCalibration>(path)
+                ?? store.Read<FarmCalibration>(store.SharedCalibrationPath) ?? DataStore.ReadDefaultCalibration();
             calibration.Normalize();
             Owner = owner;
             Title = "Калибровка · " + instance;
@@ -58,16 +63,28 @@ namespace FarmDesk
             var header = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
             DockPanel.SetDock(header, Dock.Top);
             root.Children.Add(header);
-            header.Children.Add(Theme.Text("Калибровка", 29, Theme.Ink, true));
+            header.Children.Add(Theme.Text("Ручная разметка", 29, Theme.Ink, true));
             header.Children.Add(Theme.Gap(8));
-            var commands = new WrapPanel();
-            header.Children.Add(commands);
-            role = new ComboBox { ItemsSource = CalibrationCatalog.Items, MinWidth = 280, Padding = new Thickness(8), Margin = new Thickness(0, 0, 8, 0) };
+            var selectors = new WrapPanel();
+            header.Children.Add(selectors);
+            section = new ComboBox { MinWidth = 155, Padding = new Thickness(8), Margin = new Thickness(0, 0, 8, 0) };
+            section.SelectionChanged += delegate { UpdateRoles(); };
+            selectors.Children.Add(section);
+            role = new ComboBox { MinWidth = 245, Padding = new Thickness(8), Margin = new Thickness(0, 0, 12, 0) };
             role.SelectionChanged += delegate { SetRole(); };
-            commands.Children.Add(role);
-            commands.Children.Add(Theme.Button("Снять окно Android", Theme.Green, Theme.Paper, async delegate { await Capture(); }));
+            selectors.Children.Add(role);
+            advanced = new CheckBox { Content = "Дополнительные метки", VerticalAlignment = VerticalAlignment.Center };
+            advanced.Click += delegate { UpdateSections(); };
+            selectors.Children.Add(advanced);
+            var commands = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+            header.Children.Add(commands);
+            commands.Children.Add(Theme.Button("Снять кадр игры", Theme.Green, Theme.Paper, async delegate { await Capture(); }));
             commands.Children.Add(Theme.Button("Открыть снимок", Theme.Shade, Theme.Ink, delegate { OpenShot(); }));
-            commands.Children.Add(Theme.Button("Убрать последнюю точку", Theme.Shade, Theme.Ink, delegate { RemoveLast(); }));
+            commands.Children.Add(Theme.Button("Сохранить общий шаблон", Theme.Shade, Theme.Ink, delegate { SaveShared(); }));
+            apply = Theme.Button("Применить разметку", Theme.Green, Theme.Paper, delegate { Apply(); });
+            commands.Children.Add(apply);
+            undo = Theme.Button("Убрать точку", Theme.Shade, Theme.Ink, delegate { RemoveLast(); });
+            commands.Children.Add(undo);
             areaSettings = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             areaSettings.Children.Add(Theme.Text("Шаг, пикс. ", 13, Theme.Ink));
             areaStep = new TextBox { Text = (calibration.Field == null ? 26 : calibration.Field.Step).ToString(), Width = 36, MaxLength = 2 };
@@ -77,6 +94,7 @@ namespace FarmDesk
             instructions = Theme.Text("", 13, Theme.Soft);
             instructions.Margin = new Thickness(0, 9, 0, 0);
             header.Children.Add(instructions);
+            header.Children.Add(Theme.Text("Правки сохраняются в черновике. Чтобы использовать разметку для фарма, нажми «Применить разметку».", 12, Theme.Soft));
             status = Theme.Text("", 13, Theme.Green, true);
             status.Margin = new Thickness(0, 9, 0, 0);
             DockPanel.SetDock(status, Dock.Bottom);
@@ -101,7 +119,9 @@ namespace FarmDesk
             canvas.Children.Add(outline);
             root.Children.Add(host);
             Content = root;
-            role.SelectedIndex = calibration.Viewport == null ? 0 : 1;
+            UpdateSections();
+            if (calibration.Viewport != null)
+                role.SelectedItem = CalibrationCatalog.Sections[0].Items.First(item => item.Kind == MarkerKind.Field);
             Closed += delegate
             {
                 if (frame != null) frame.Dispose();
@@ -111,11 +131,36 @@ namespace FarmDesk
 
         private MarkerItem Current { get { return (MarkerItem)role.SelectedItem; } }
 
+        private void UpdateSections()
+        {
+            var selected = (CalibrationSection)section.SelectedItem;
+            bool showAdvanced = advanced.IsChecked == true;
+            CalibrationSection[] choices = CalibrationCatalog.Sections
+                .Where(group => showAdvanced || group.Items.Any(item => !item.Advanced)).ToArray();
+            section.ItemsSource = choices;
+            CalibrationSection next = choices.Contains(selected) ? selected : choices[0];
+            if (ReferenceEquals(section.SelectedItem, next)) UpdateRoles();
+            else section.SelectedItem = next;
+        }
+
+        private void UpdateRoles()
+        {
+            var selected = (CalibrationSection)section.SelectedItem;
+            if (selected == null) return;
+            MarkerItem previous = Current;
+            bool showAdvanced = advanced.IsChecked == true;
+            MarkerItem[] choices = selected.Items.Where(item => showAdvanced || !item.Advanced).ToArray();
+            role.ItemsSource = choices;
+            role.SelectedItem = choices.Contains(previous) ? previous : choices[0];
+        }
+
         private void SetRole()
         {
             if (Current == null || instructions == null) return;
             instructions.Text = SelectionHint(Current);
             areaSettings.Visibility = Current.Kind == MarkerKind.Field ? Visibility.Visible : Visibility.Collapsed;
+            undo.Visibility = Current.Kind == MarkerKind.Field || Current.Kind == MarkerKind.Slot || IsToolGrip(Current)
+                ? Visibility.Visible : Visibility.Collapsed;
             outline.Visibility = Visibility.Collapsed;
             ShowSavedPoints();
             SetStatus("");
@@ -128,25 +173,47 @@ namespace FarmDesk
 
         private static bool IsPointRole(MarkerItem item)
         {
-            return item.Kind == MarkerKind.Field || item.Kind == MarkerKind.Plot || item.Kind == MarkerKind.Slot || IsToolGrip(item)
+            return item.Kind == MarkerKind.Field || item.Kind == MarkerKind.Slot || IsToolGrip(item)
                 || item.Key == "seedTarget" || item.Key == "sickleTarget";
         }
 
         private static string SelectionHint(MarkerItem item)
         {
-            if (item.Kind == MarkerKind.Plot) return "Кликни по центру каждой грядки в порядке прохода. Номера покажут порядок жеста.";
-            if (item.Kind == MarkerKind.Slot) return "Кликни по центру каждого слота. Номера покажут порядок проверки.";
-            if (IsToolGrip(item)) return "Кликни по центру иконки, за который её можно перетащить. Повторный клик переставит точку.";
+            if (IsToolGrip(item)) return item.Hint + " Кликни по центру, за который можно потянуть.";
             return item.Hint;
         }
 
         private void SetStatus(string message)
         {
-            string[] missing = calibration.Missing();
+            string[] missing = calibration.MissingForRun(repeat);
+            apply.IsEnabled = missing.Length == 0 && areaDraft.Count == 0;
             status.Text = message.Length == 0
-                ? String.Format("Грядок {0} · слотов {1} · обязательных элементов осталось {2}",
-                    calibration.PlotPoints().Length, calibration.Slots.Count, missing.Length)
+                ? missing.Length == 0 ? "Разметку можно применить" : "В черновике осталось отметить " + missing.Length + " элементов"
                 : message;
+        }
+
+        private void Apply()
+        {
+            if (working || areaDraft.Count != 0 || calibration.MissingForRun(repeat).Length != 0) return;
+            try
+            {
+                if (calibration.PlotPoints().Length == 0) throw new CycleStop("Отметь участок грядок.");
+                store.Write(path, calibration);
+                DialogResult = true;
+            }
+            catch (Exception error) { SetStatus(error.Message); }
+        }
+
+        private void SaveShared()
+        {
+            if (working) return;
+            try
+            {
+                calibration.ValidateShared();
+                store.Write(store.SharedCalibrationPath, calibration);
+                SetStatus("Общий шаблон сохранён · " + calibration.PlotPoints().Length + " грядок");
+            }
+            catch (Exception error) { SetStatus(error.Message); }
         }
 
         private async Task Capture()
@@ -163,8 +230,8 @@ namespace FarmDesk
                 await Task.Delay(380);
                 Bitmap taken = full ? surface.CaptureClient() : surface.Capture(calibration.Viewport);
                 SetFrame(taken, full);
-                SetStatus(IsPointRole(item) ? "Кликни на снимке. Точка сохранится в карточке."
-                    : "Проведи прямоугольник на снимке. Область сохранится в карточке.");
+                SetStatus(IsPointRole(item) ? "Кликни на снимке, чтобы добавить точку в черновик."
+                    : "Проведи прямоугольник на снимке, чтобы добавить область в черновик.");
             }
             catch (Exception error) { SetStatus(error.Message); }
             finally { working = false; Activate(); }
@@ -277,9 +344,9 @@ namespace FarmDesk
                     calibration.Viewport = area;
                 }
                 ApplySelection(item, area, selection);
-                store.Write(path, calibration);
+                store.Write(draftPath, calibration);
                 ShowSavedPoints();
-                SetStatus(item.Name + " сохранён · осталось " + calibration.Missing().Length);
+                SetStatus("В черновике · " + item.Name);
             }
             catch (Exception error) { SetStatus(error.Message); }
         }
@@ -320,7 +387,7 @@ namespace FarmDesk
             var area = new FieldArea { Left = left, Top = top, Bottom = bottom, Step = step };
             area.Sweep(DesktopSurface.FrameWidth, DesktopSurface.FrameHeight);
             calibration.Field = area;
-            store.Write(path, calibration);
+            store.Write(draftPath, calibration);
         }
 
         private PixelPoint AreaOffset()
@@ -341,18 +408,17 @@ namespace FarmDesk
             {
                 case MarkerKind.Marker: calibration.Markers[item.Key] = ScreenVision.Make(frame, selection); break;
                 case MarkerKind.Counter: calibration.Counters[item.Key] = area; break;
-                case MarkerKind.Plot: AddPoint(calibration.Plots, area, 30); break;
-                case MarkerKind.Slot: AddPoint(calibration.Slots, area, 24); break;
+                case MarkerKind.Slot: AddSlot(area); break;
             }
         }
 
-        private void AddPoint(System.Collections.Generic.List<VisualRegion> points, VisualRegion area, int limit)
+        private void AddSlot(VisualRegion area)
         {
-            if (points.Count >= limit) throw new CycleStop("Достигнут лимит точек для одного кадра.");
-            if (points.Any(point => Math.Abs(point.X + point.Width / 2 - area.X - area.Width / 2) < 0.008
+            if (calibration.Slots.Count >= 24) throw new CycleStop("Достигнут лимит мест в киоске.");
+            if (calibration.Slots.Any(point => Math.Abs(point.X + point.Width / 2 - area.X - area.Width / 2) < 0.008
                 && Math.Abs(point.Y + point.Height / 2 - area.Y - area.Height / 2) < 0.01))
                 throw new CycleStop("Эта точка уже добавлена.");
-            points.Add(area);
+            calibration.Slots.Add(area);
         }
 
         private void RemoveLast()
@@ -368,16 +434,14 @@ namespace FarmDesk
                     SetStatus("Отметь следующий угол области.");
                     return;
                 }
-                var points = Current.Kind == MarkerKind.Plot ? calibration.Plots
-                    : Current.Kind == MarkerKind.Slot ? calibration.Slots : null;
-                if (points != null && points.Count != 0)
-                    points.RemoveAt(points.Count - 1);
+                if (Current.Kind == MarkerKind.Slot && calibration.Slots.Count != 0)
+                    calibration.Slots.RemoveAt(calibration.Slots.Count - 1);
                 else if (!IsToolGrip(Current) || !calibration.Markers.Remove(Current.Key))
                 {
-                    SetStatus("Выбери сохранённую группу грядок, инструмент или группу слотов.");
+                    SetStatus("Нет сохранённой точки для удаления.");
                     return;
                 }
-                store.Write(path, calibration);
+                store.Write(draftPath, calibration);
                 outline.Visibility = Visibility.Collapsed;
                 ShowSavedPoints();
                 SetStatus("");
@@ -398,11 +462,10 @@ namespace FarmDesk
                 return;
             }
 
-            var points = item.Kind == MarkerKind.Plot ? calibration.Plots : item.Kind == MarkerKind.Slot ? calibration.Slots : null;
-            if (points != null)
+            if (item.Kind == MarkerKind.Slot)
             {
-                for (int index = 0; index < points.Count; index++)
-                    AddBadge(points[index], (index + 1).ToString(), bounds);
+                for (int index = 0; index < calibration.Slots.Count; index++)
+                    AddBadge(calibration.Slots[index], (index + 1).ToString(), bounds);
             }
             else if (IsToolGrip(item))
             {

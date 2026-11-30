@@ -61,8 +61,6 @@ namespace FarmDesk
             double pitch = Step * (double)width / DesktopSurface.FrameWidth;
             int columns = Math.Max(1, (int)Math.Round((top.X - left.X) / pitch));
             int rows = Math.Max(1, (int)Math.Round((bottom.X - left.X) / pitch));
-            if (columns * rows > 120) throw new CycleStop("Увеличь шаг прохода или уменьши область поля.");
-
             var points = new List<Point>();
             for (int column = 0; column < columns; column++)
             {
@@ -88,6 +86,7 @@ namespace FarmDesk
         public List<VisualRegion> Plots { get; set; }
         public List<VisualRegion> Slots { get; set; }
         public FieldArea Field { get; set; }
+        internal double FieldTemplateScale;
 
         public FarmCalibration()
         {
@@ -105,19 +104,14 @@ namespace FarmDesk
             if (Slots == null) Slots = new List<VisualRegion>();
         }
 
-        public string[] Missing()
-        {
-            return Missing(false);
-        }
-
-        public string[] Missing(bool fieldOnly)
+        public string[] Missing(bool requireField = true)
         {
             var missing = new List<string>();
-            if (Viewport == null) missing.Add("Область Android");
-            if (Field == null && Plots.Count == 0) missing.Add("Область грядок");
-            if (!fieldOnly && Slots.Count == 0) missing.Add("Центры слотов");
+            if (requireField && Viewport == null) missing.Add("Область Android");
+            if (requireField && Field == null && Plots.Count == 0) missing.Add("Область грядок");
+            if (Slots.Count == 0) missing.Add("Места в киоске");
             missing.AddRange(CalibrationCatalog.Items.Where(item =>
-                item.Required && (!fieldOnly || CalibrationCatalog.FieldKeys.Contains(item.Key))
+                item.Required
                 && (item.Kind == MarkerKind.Marker && !Markers.ContainsKey(item.Key)
                     || item.Kind == MarkerKind.Counter && !Counters.ContainsKey(item.Key)))
                 .Select(item => item.Name));
@@ -129,19 +123,50 @@ namespace FarmDesk
             return Field != null ? Field.Sweep(DesktopSurface.FrameWidth, DesktopSurface.FrameHeight) : Plots.Select(plot =>
                 ScreenVision.Center(plot.ToRectangle(DesktopSurface.FrameWidth, DesktopSurface.FrameHeight))).ToArray();
         }
+
+        internal string[] MissingForRun(bool repeat, bool requireField = true)
+        {
+            string[] missing = Missing(requireField);
+            return repeat && !Markers.ContainsKey("shopClose")
+                ? missing.Concat(new[] { "Закрыть киоск" }).ToArray() : missing;
+        }
+
+        internal void ValidateShared()
+        {
+            if (Field == null) throw new CycleStop("Для общего шаблона отметь участок целиком по трём углам.");
+            string[] missing = Missing();
+            if (missing.Length != 0) throw new CycleStop("Дополни разметку · " + String.Join(", ", missing.Take(5)) + ".");
+            if (!Markers.ContainsKey("shopClose") || !Markers.ContainsKey("listingClose"))
+                throw new CycleStop("Для общего шаблона отметь крестики киоска и формы продажи.");
+            PlotPoints();
+        }
     }
 
-    internal enum MarkerKind { Viewport, Field, Marker, Counter, Plot, Slot }
+    internal enum MarkerKind { Viewport, Field, Marker, Counter, Slot }
 
     internal sealed class MarkerItem
     {
         public readonly string Key, Name, Hint;
         public readonly MarkerKind Kind;
-        public readonly bool Required;
+        public readonly bool Required, Advanced;
 
-        public MarkerItem(string key, string name, string hint, MarkerKind kind, bool required)
+        public MarkerItem(string key, string name, string hint, MarkerKind kind, bool required, bool advanced = false)
         {
-            Key = key; Name = name; Hint = hint; Kind = kind; Required = required;
+            Key = key; Name = name; Hint = hint; Kind = kind; Required = required; Advanced = advanced;
+        }
+
+        public override string ToString() { return Name; }
+    }
+
+    internal sealed class CalibrationSection
+    {
+        public readonly string Name;
+        public readonly MarkerItem[] Items;
+
+        public CalibrationSection(string name, params MarkerItem[] items)
+        {
+            Name = name;
+            Items = items;
         }
 
         public override string ToString() { return Name; }
@@ -149,72 +174,74 @@ namespace FarmDesk
 
     internal static class CalibrationCatalog
     {
-        internal static readonly HashSet<string> FieldKeys = new HashSet<string>(StringComparer.Ordinal)
+        private static MarkerItem Mark(string key, string name, string hint, bool required = true, bool advanced = false)
         {
-            "farm", "anchor", "empty", "seeded", "ripe", "seed", "seedStock", "sickle"
-        };
-
-        private static MarkerItem Mark(string key, string name, string hint, bool required)
-        {
-            return new MarkerItem(key, name, hint, MarkerKind.Marker, required);
+            return new MarkerItem(key, name, hint, MarkerKind.Marker, required, advanced);
         }
 
-        private static MarkerItem Counter(string key, string name, string hint, bool required = true)
+        private static MarkerItem Counter(string key, string name, string hint, bool required = true, bool advanced = false)
         {
-            return new MarkerItem(key, name, hint, MarkerKind.Counter, required);
+            return new MarkerItem(key, name, hint, MarkerKind.Counter, required, advanced);
         }
 
-        public static readonly MarkerItem[] Items =
+        public static readonly CalibrationSection[] Sections =
         {
-            new MarkerItem("viewport", "Область Android", "Выдели игровое изображение целиком, без рамок и рекламы BlueStacks.", MarkerKind.Viewport, true),
-            new MarkerItem("field", "Ферма · область грядок", "Совмести ориентир с полупрозрачной меткой. Для разметки поля отметь левый, верхний и нижний углы.", MarkerKind.Field, false),
-            Mark("farm", "Ферма · элемент интерфейса", "Выдели постоянную кнопку, которая видна также при выборе семян и серпа. Обойди счётчики.", true),
-            Mark("anchor", "Ферма · ориентир камеры", "Выдели неподвижную деталь рядом с грядками, видимую при выборе инструмента. Для продажи умести в кадре также киоск.", true),
-            new MarkerItem("plot", "Ферма · центр грядки", "Выдели небольшую область в центре каждой грядки. Центры добавляются в порядке жеста.", MarkerKind.Plot, true),
-            Mark("empty", "Грядка · пустая", "Выдели центральную часть пустой грядки.", true),
-            Mark("seeded", "Грядка · засеянная", "Выдели участок того же размера на молодом посеве.", true),
-            Mark("growing", "Грядка · растущая пшеница", "Выдели центральный участок зелёной пшеницы незадолго до созревания.", false),
-            Mark("ripe", "Грядка · спелая", "Выдели участок того же размера на созревшей пшенице.", true),
-            Mark("seed", "Инструмент · семена пшеницы", "Выдели именно перетаскиваемую иконку пшеницы в выборе семян.", true),
-            Mark("seedTarget", "Инструмент · грядка под меню семян", "На том же кадре отметь центр грядки, на которой открыто меню семян.", false),
-            Counter("seedStock", "Инструмент · количество семян", "Если хочешь предварительно проверять запас, обведи число на иконке пшеницы.", false),
-            Mark("sickle", "Инструмент · серп", "Выдели иконку серпа, когда открыто меню спелой пшеницы.", true),
-            Mark("sickleTarget", "Инструмент · грядка под меню серпа", "На том же кадре отметь центр грядки, на которой открыто меню серпа.", false),
-            Mark("clearSelection", "Ферма · снять выделение с грядки", "Выдели свободный участок земли за пределами грядок. Нажатие должно только закрывать меню инструмента.", false),
-            Mark("stall", "Ферма · придорожный киоск", "Выдели область киоска, по центру которой его можно открыть.", true),
-            Mark("shop", "Киоск · заголовок", "Выдели постоянный элемент заголовка внутри своего киоска.", true),
-            Mark("shopClose", "Киоск · закрыть", "Выдели красный крестик, которым закрывается собственный киоск.", false),
-            new MarkerItem("slot", "Киоск · центр слота", "Выдели центр слота. Повтори для каждого проверяемого слота.", MarkerKind.Slot, true),
-            Mark("free", "Киоск · свободный слот", "Выдели значок пустого слота в его центре.", true),
-            Mark("sold", "Киоск · продано", "Выдели значок получения монет в центре проданного слота.", false),
-            Mark("soldAlt", "Киоск · продано другому покупателю", "Сохрани альтернативный вид значка продажи по центру ячейки.", false),
-            Mark("occupied", "Киоск · пшеница выставлена", "Выдели пшеницу по центру уже выставленной партии, если она видна.", false),
-            Mark("listing", "Продажа · заголовок формы", "Выдели устойчивый элемент формы продажи.", true),
-            Mark("listingClose", "Продажа · закрыть форму", "Выдели красный крестик, который возвращает из формы в киоск.", false),
-            Counter("silo", "Продажа · заполненность силоса", "Выдели строку с числами через дробь над списком культур в форме продажи.", false),
-            Mark("wheat", "Продажа · выбрать пшеницу", "Выдели доступную для выбора иконку пшеницы в форме продажи.", true),
-            Mark("selected", "Продажа · пшеница выбрана", "Выдели постоянный элемент, который подтверждает выбор пшеницы.", true),
-            Counter("stock", "Продажа · остаток пшеницы", "Обведи только число пшеницы в наличии. В области не должно быть других чисел."),
-            Counter("amount", "Продажа · размер партии", "Обведи только число единиц в партии."),
-            Counter("price", "Продажа · цена партии", "Обведи только числовую цену в монетах."),
-            Mark("amountUp", "Продажа · прибавить единицу", "Выдели кнопку количества +.", true),
-            Mark("amountDown", "Продажа · убрать единицу", "Выдели кнопку количества −.", true),
-            Mark("priceUp", "Продажа · повысить цену", "Выдели кнопку цены + за монеты.", true),
-            Mark("priceDown", "Продажа · снизить цену", "Выдели кнопку цены −.", true),
-            Mark("priceMin", "Продажа · минимальная цена", "Выдели кнопку с двумя стрелками влево под ценой в монетах.", false),
-            Mark("submit", "Продажа · выставить за монеты", "Выдели безопасную кнопку выставления. Отдельно сохрани форму без алмазов и ускорений.", true),
-            Mark("coins", "Продажа · значок монеты", "Выдели значок монеты рядом с ценой, отдельно от кнопки выставления.", true),
-            Mark("adFree", "Газета · бесплатное объявление", "Выдели заголовок объявления и строку под ним, когда объявление доступно бесплатно.", false),
-            Mark("adFreePanel", "Газета · область условия объявления", "Выдели соседнюю область, где отображаются ожидание или стоимость, на кадре с бесплатной кнопкой.", false),
-            Mark("adUnavailable", "Газета · объявление недоступно", "Выдели неактивную кнопку вместе с её фоном после публикации бесплатного объявления.", false),
-            Mark("adOn", "Газета · бесплатное объявление выбрано", "Выдели тот же переключатель во включённом состоянии.", false),
-            Mark("adOff", "Газета · объявление выключено", "Выдели переключатель объявлений в явном выключенном состоянии.", true),
-            Mark("full", "Препятствие · заполнен силос", "Выдели неизменную часть сообщения о полном силосе.", false),
-            Mark("noSeeds", "Препятствие · нет семян", "Выдели неизменную часть сообщения об отсутствии семян.", false),
-            Mark("offline", "Препятствие · нет соединения", "Выдели сообщение о соединении, без кнопок платных действий.", false),
-            Mark("reconnect", "Препятствие · переподключиться", "Выдели обычную кнопку переподключения без платных действий.", false),
-            Mark("loading", "Препятствие · игра загружается", "Выдели логотип на экране загрузки.", false)
+            new CalibrationSection("Поле и камера",
+                new MarkerItem("viewport", "Границы игры", "Обведи изображение игры целиком без рамок BlueStacks.", MarkerKind.Viewport, true),
+                Mark("farm", "Признак экрана фермы", "Обведи постоянную кнопку, видимую с меню семян и серпа. Избегай счётчиков."),
+                Mark("anchor", "Ориентир камеры", "Обведи неподвижную деталь. Оставь в кадре поле и киоск."),
+                new MarkerItem("field", "Участок целиком", "Отметь левый, верхний и нижний углы участка. Программа сама расставит точки прохода.", MarkerKind.Field, true),
+                Mark("stall", "Киоск на ферме", "Обведи киоск так, чтобы его можно было открыть нажатием по центру."),
+                Mark("clearSelection", "Закрыть меню грядки", "Обведи свободный участок земли, нажатие на который закрывает меню.", false, true)),
+            new CalibrationSection("Посев и сбор",
+                Mark("empty", "Пустая грядка", "Обведи центральную часть пустой грядки."),
+                Mark("seeded", "Молодой посев", "Обведи тот же участок на недавно засеянной грядке."),
+                Mark("ripe", "Спелая пшеница", "Обведи тот же участок на созревшей грядке."),
+                Mark("seed", "Иконка семян", "Открой выбор семян на пустой грядке и отметь иконку пшеницы."),
+                Mark("sickle", "Иконка серпа", "Открой меню спелой пшеницы и отметь серп."),
+                Mark("growing", "Подросшая пшеница", "Обведи зелёную пшеницу незадолго до созревания.", false, true),
+                Mark("seedTarget", "Грядка под меню семян", "На кадре с семенами отметь центр грядки, на которой открыто меню.", false, true),
+                Counter("seedStock", "Число семян", "Обведи число на иконке пшеницы для проверки запаса.", false, true),
+                Mark("sickleTarget", "Грядка под меню серпа", "На кадре с серпом отметь центр грядки, на которой открыто меню.", false, true)),
+            new CalibrationSection("Киоск",
+                Mark("shop", "Заголовок киоска", "Обведи постоянный элемент заголовка внутри своего киоска."),
+                Mark("shopClose", "Закрыть киоск", "Обведи крестик киоска. Он нужен для повторения цикла.", false),
+                new MarkerItem("slot", "Места для товара", "Кликни по центру каждого места, которое будет проверять программа.", MarkerKind.Slot, true),
+                Mark("free", "Значок пустого места", "Обведи значок в центре свободного места."),
+                Mark("sold", "Значок получения монет", "Обведи значок в центре проданной партии.", false),
+                Mark("soldAlt", "Другой вид значка продажи", "Обведи альтернативный значок в центре проданной партии.", false, true),
+                Mark("occupied", "Выставленная пшеница", "Обведи пшеницу по центру уже выставленной партии.", false, true)),
+            new CalibrationSection("Продажа",
+                Mark("listing", "Заголовок формы", "Обведи постоянный элемент формы продажи."),
+                Mark("listingClose", "Закрыть форму", "Обведи крестик, который возвращает из формы в киоск.", false),
+                Mark("wheat", "Иконка пшеницы", "Обведи иконку пшеницы, на которую нужно нажать в форме."),
+                Mark("selected", "Пшеница выбрана", "Обведи элемент, который появляется после выбора пшеницы."),
+                Counter("stock", "Пшеница в наличии", "Обведи только число единиц пшеницы в силосе."),
+                Counter("amount", "Размер партии", "Обведи только число единиц в партии."),
+                Counter("price", "Цена партии", "Обведи только цену в монетах."),
+                Mark("amountUp", "Количество +", "Обведи кнопку увеличения количества."),
+                Mark("amountDown", "Количество −", "Обведи кнопку уменьшения количества."),
+                Mark("priceUp", "Цена +", "Обведи кнопку повышения цены в монетах."),
+                Mark("priceDown", "Цена −", "Обведи кнопку снижения цены."),
+                Mark("priceMin", "Минимальная цена", "Обведи кнопку с двумя стрелками влево под ценой.", false),
+                Mark("submit", "Выставить за монеты", "Обведи кнопку выставления товара за монеты."),
+                Mark("coins", "Значок монеты", "Обведи значок монеты рядом с ценой."),
+                Counter("silo", "Заполненность силоса", "Обведи числа через дробь над списком культур в форме.", false, true)),
+            new CalibrationSection("Реклама",
+                Mark("adOff", "Реклама выключена", "Обведи выключенный переключатель. Эта метка нужна и для продажи без рекламы."),
+                Mark("adFree", "Доступно бесплатно", "Обведи заголовок объявления и строку под ним, когда реклама бесплатна.", false),
+                Mark("adFreePanel", "Условие объявления", "На том же кадре обведи область, где указана стоимость или время ожидания.", false),
+                Mark("adOn", "Реклама включена", "Обведи включённый переключатель бесплатного объявления.", false),
+                Mark("adUnavailable", "Реклама недоступна", "Обведи неактивную кнопку вместе с фоном после публикации.", false, true)),
+            new CalibrationSection("Сбои",
+                Mark("full", "Силос заполнен", "Обведи неизменную часть этого сообщения.", false, true),
+                Mark("noSeeds", "Нет семян", "Обведи неизменную часть сообщения об отсутствии семян.", false, true),
+                Mark("offline", "Нет соединения", "Обведи сообщение о соединении.", false, true),
+                Mark("reconnect", "Переподключиться", "Обведи обычную кнопку переподключения.", false, true),
+                Mark("loading", "Загрузка игры", "Обведи логотип на экране загрузки.", false, true))
         };
+
+        public static readonly MarkerItem[] Items = Sections.SelectMany(section => section.Items).ToArray();
     }
 
     internal static class ScreenVision
@@ -250,6 +277,21 @@ namespace FarmDesk
         public static bool Matches(Bitmap image, VisualMarker marker, int limit)
         {
             return marker != null && Distance(image, marker, Base(image, marker)) <= limit;
+        }
+
+        internal static bool MatchesShop(Bitmap image, FarmCalibration profile)
+        {
+            VisualMarker awning, frame;
+            if (!profile.Markers.TryGetValue("shopAwning", out awning) ||
+                !profile.Markers.TryGetValue("shopFrame", out frame))
+            {
+                VisualMarker title;
+                return profile.Markers.TryGetValue("shop", out title) && Matches(image, title, 17);
+            }
+
+            // The coin animation crosses the close button after a sale is collected.
+            return new[] { awning, frame }.All(part =>
+                Matches(image, part, 18) || Locate(image, part, Base(image, part), 2, 18).HasValue);
         }
 
         public static Rectangle Base(Bitmap image, VisualMarker marker) { return marker.Region.ToRectangle(image.Width, image.Height); }
@@ -306,7 +348,22 @@ namespace FarmDesk
             return match;
         }
 
-        private sealed class PixelSearch
+        internal static byte[] CopyPixels(Bitmap image)
+        {
+            int stride = image.Width * 3;
+            var pixels = new byte[stride * image.Height];
+            BitmapData data = image.LockBits(new Rectangle(0, 0, image.Width, image.Height),
+                ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                for (int y = 0; y < image.Height; y++)
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), pixels, y * stride, stride);
+            }
+            finally { image.UnlockBits(data); }
+            return pixels;
+        }
+
+        internal sealed class PixelSearch
         {
             private readonly byte[] bgr;
             private readonly int stride;
@@ -314,17 +371,14 @@ namespace FarmDesk
             private readonly int[] sample;
 
             public PixelSearch(Bitmap image, VisualMarker marker, Size size)
+                : this(CopyPixels(image), image.Width * 3, marker, size)
             {
-                stride = image.Width * 3;
-                bgr = new byte[stride * image.Height];
-                BitmapData data = image.LockBits(new Rectangle(0, 0, image.Width, image.Height),
-                    ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-                try
-                {
-                    for (int y = 0; y < image.Height; y++)
-                        Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), bgr, y * stride, stride);
-                }
-                finally { image.UnlockBits(data); }
+            }
+
+            public PixelSearch(byte[] pixels, int stride, VisualMarker marker, Size size)
+            {
+                this.stride = stride;
+                bgr = pixels;
                 sample = marker.Rgb;
                 for (int y = 0; y < Samples; y++)
                     for (int x = 0; x < Samples; x++)

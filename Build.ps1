@@ -8,7 +8,8 @@ $references = @(
     'System.Runtime.InteropServices.WindowsRuntime.dll'
 )
 $cscArgs = @('/nologo','/langversion:5','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/utf8output',
-    "/out:$(Join-Path $PSScriptRoot 'HayDayManager.exe')","/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')")
+    "/out:$(Join-Path $PSScriptRoot 'HayDayManager.exe')","/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')",
+    "/resource:$(Join-Path $PSScriptRoot 'default-calibration.json'),FarmDesk.DefaultCalibration")
 foreach ($name in $references) {
     $file = Join-Path $framework $name
     if (-not (Test-Path -LiteralPath $file)) { $file = Join-Path (Join-Path $framework 'WPF') $name }

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -10,17 +11,17 @@ namespace FarmDesk
 {
     internal static class Theme
     {
-        public static readonly Brush Canvas = Brush("#F1F2EE");
-        public static readonly Brush Paper = Brush("#FFFFFF");
-        public static readonly Brush Ink = Brush("#171A17");
-        public static readonly Brush Soft = Brush("#626861");
-        public static readonly Brush Line = Brush("#DADFD7");
-        public static readonly Brush Green = Brush("#17613B");
-        public static readonly Brush GreenLight = Brush("#E0F2E3");
-        public static readonly Brush Red = Brush("#A63138");
-        public static readonly Brush RedLight = Brush("#F9E7E8");
-        public static readonly Brush Dark = Brush("#1A201A");
-        public static readonly Brush Shade = Brush("#E7EAE4");
+        public static readonly Brush Canvas = Brush("#13161A");
+        public static readonly Brush Paper = Brush("#1B1F24");
+        public static readonly Brush Ink = Brush("#F2F5F7");
+        public static readonly Brush Soft = Brush("#AEB9C4");
+        public static readonly Brush Line = Brush("#343D46");
+        public static readonly Brush Green = Brush("#7BE1A8");
+        public static readonly Brush GreenLight = Brush("#294535");
+        public static readonly Brush Red = Brush("#FB8D95");
+        public static readonly Brush RedLight = Brush("#4D282E");
+        public static readonly Brush Dark = Brush("#0B0E11");
+        public static readonly Brush Shade = Brush("#2A3138");
 
         private static readonly ControlTemplate RoundedButton = (ControlTemplate)XamlReader.Parse(
             "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' " +
@@ -63,6 +64,24 @@ namespace FarmDesk
                 Template = RoundedButton, Margin = new Thickness(0, 0, 7, 0)
             };
             if (click != null) button.Click += click;
+            return button;
+        }
+
+        public static Button IconButton(string geometry, string label, RoutedEventHandler click)
+        {
+            var icon = new Canvas { Width = 16, Height = 16, IsHitTestVisible = false };
+            icon.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse(geometry), Stroke = Ink, StrokeThickness = 1.65,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round
+            });
+            Button button = Button("", Shade, Ink, click);
+            button.Content = icon;
+            button.Width = button.Height = 34;
+            button.Padding = button.Margin = new Thickness(0);
+            button.ToolTip = label;
+            AutomationProperties.SetName(button, label);
             return button;
         }
 

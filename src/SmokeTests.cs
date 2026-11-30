@@ -32,11 +32,13 @@ namespace FarmDesk
             int failures = 0;
             failures += RunCase(log, "Цикл на визуальном стенде", () => FullCycle(log, preview));
             failures += RunCase(log, "Отмена во время созревания", CancelDuringWait);
+            failures += RunCase(log, "Созревание при частичном посеве", PartialSowing);
             failures += RunCase(log, "Нет семян", NoSeed);
             failures += RunCase(log, "Полный силос", FullSilo);
             failures += RunCase(log, "Перезапуск участка и занятое место продажи", OccupiedSlot);
             failures += RunCase(log, "Распознавание счётчика Windows", ReadCounter);
             failures += RunCase(log, "Сохранение карточек", () => Persistence(folder));
+            failures += RunCase(log, "Выбор рабочей разметки после перезапуска", () => CalibrationChoice(folder));
             failures += RunCase(log, "Инвентаризация BlueStacks", EnvironmentSummary);
             log.Add(Format("Итог · {0} сбоев · {1:F2} с", failures, time.Elapsed.TotalSeconds));
             File.WriteAllLines(reportPath, log, new UTF8Encoding(false));
@@ -57,6 +59,20 @@ namespace FarmDesk
                 log.Add("Сбой · " + error.GetType().Name + " · " + error.Message);
                 return 1;
             }
+        }
+
+        private static string PartialSowing()
+        {
+            Require(!LiveCycle.CanFinishWaiting(21, 21, 8, 13, false), "Нельзя завершать ожидание, пока пшеница созревает.");
+            Require(LiveCycle.CanFinishWaiting(21, 21, 0, 13, false), "Пустые грядки не должны блокировать сбор спелых.");
+            Require(LiveCycle.CanFinishWaiting(21, 19, 0, 13, false), "Два временно скрытых участка не должны блокировать ожидание.");
+            Require(LiveCycle.CanFinishWaiting(21, 19, 1, 18, true), "После срока созревания можно собрать подтверждённые спелые грядки.");
+            Require(LiveCycle.CanFinishWaiting(81, 80, 1, 79, true), "То же правило должно работать на большом поле.");
+            Require(LiveCycle.CanFinishWaiting(81, 74, 1, 73, true), "Допустимое число временно скрытых грядок зависит от размера поля.");
+            Require(!LiveCycle.CanFinishWaiting(81, 68, 1, 67, true), "При недостаточной видимости большого поля продолжать нельзя.");
+            Require(!LiveCycle.CanFinishWaiting(21, 21, 21, 0, true), "Таймер сам по себе не подтверждает зрелость.");
+            Require(!LiveCycle.CanFinishWaiting(21, 18, 0, 18, true), "При недостоверном кадре продолжать нельзя.");
+            return "сбор подтверждается по кадру, частично созревшее поле не блокирует сбор после ожидания";
         }
 
         private static string ReadCounter()
@@ -195,28 +211,26 @@ namespace FarmDesk
             string testFolder = Path.Combine(folder, "smoke-data-" + Guid.NewGuid().ToString("N"));
             var store = new DataStore(testFolder);
             ManagerSettings settings = store.Load();
-            Require(settings.ParallelLimit == 1 && settings.Cards.Count == 0, "Неверное исходное состояние карточек.");
+            Require(settings.Cards.Count == 0, "Неверное исходное состояние карточек.");
 
             FarmCard first = settings.Attach("Pie64");
             string createdAt = first.CreatedUtc;
             Require(Object.ReferenceEquals(first, settings.Attach("Pie64")), "Повторное подключение создало дубликат.");
             first.Comment = "Проверка UTF-8 · Поле №1";
             first.Options.Batch = 7;
-            first.LastOperation = "В очереди";
-            settings.ParallelLimit = 2;
+            first.LastOperation = "Ферма открыта";
             store.Save(settings);
 
             ManagerSettings loaded = new DataStore(testFolder).Load();
             FarmCard same = loaded.Attach("Pie64");
             Require(loaded.Cards.Count == 1 && same.Number == 1 && same.CreatedUtc == createdAt &&
-                same.Comment == first.Comment && same.Options.Batch == 7 && same.LastOperation == "В очереди" &&
-                loaded.ParallelLimit == 2, "Карточка или параметры исчезли после загрузки.");
+                same.Comment == first.Comment && same.Options.Batch == 7 && same.LastOperation == "Ферма открыта", "Карточка или параметры исчезли после загрузки.");
             FarmCard other = loaded.Attach("Pie64_2");
             Require(other.Number == 2 && store.DeviceFolder(first.InstanceId) != store.DeviceFolder(other.InstanceId),
                 "Второе устройство не получило свой номер и каталог.");
             store.Save(loaded);
             Require(new DataStore(testFolder).Load().Cards.Count == 2, "Повторная запись карточек не сохранилась.");
-            return "два стабильных ID · номер, дата, комментарий, операция, настройки и лимит восстановлены";
+            return "два стабильных ID · номер, дата, комментарий, операция, настройки восстановлены";
         }
 
         private static string EnvironmentSummary()
@@ -230,6 +244,35 @@ namespace FarmDesk
                 ? "экземпляров в конфигурации нет"
                 : string.Join(" / ", devices.Select(device => Format("{0} · {1}×{2} · {3} FPS · {4} МиБ · {5} ядер",
                     device.Id, device.Width, device.Height, device.Fps, device.RamMiB, device.Cores))));
+        }
+
+        private static string CalibrationChoice(string folder)
+        {
+            string root = Path.Combine(folder, "smoke-data-" + Guid.NewGuid().ToString("N"));
+            var store = new DataStore(root);
+            var settings = new ManagerSettings();
+            FarmCard card = settings.Attach("Pie64");
+            store.Save(settings);
+            CalibrationSource source;
+            store.ReadActiveCalibration(card, out source);
+            Require(source == CalibrationSource.Automatic, "У новой фермы должна работать готовая разметка.");
+
+            var partial = new FarmCalibration { Viewport = new VisualRegion { Width = 1, Height = 1 } };
+            store.Write(store.CalibrationPath(card.InstanceId), partial);
+            FarmCalibration complete = DataStore.ReadDefaultCalibration();
+            complete.Viewport = partial.Viewport;
+            complete.Plots.Add(new VisualRegion { X = 0.5, Y = 0.5, Width = 0.02, Height = 0.02 });
+            store.Write(store.CalibrationDraftPath(card.InstanceId), complete);
+
+            var reopened = new DataStore(root);
+            card = reopened.Load().Cards[0];
+            reopened.ReadActiveCalibration(card, out source);
+            Require(source == CalibrationSource.Automatic, "Черновик или неполный старый файл перехватил готовое распознавание.");
+            reopened.Write(reopened.CalibrationPath(card.InstanceId), complete);
+            reopened.Write(reopened.CalibrationDraftPath(card.InstanceId), partial);
+            reopened.ReadActiveCalibration(card, out source);
+            Require(source == CalibrationSource.Manual, "Пробное редактирование заменило применённую разметку.");
+            return "готовый режим пережил неполную разметку и перезапуск · применённая разметка пережила новый черновик";
         }
 
         private static void CheckFrame(CycleStand stand, Action<Bitmap> check)

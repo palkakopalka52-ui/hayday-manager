@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text.RegularExpressions;
 
@@ -51,9 +52,11 @@ namespace FarmDesk
         public string Comment { get; set; }
         public bool IsTestFarm { get; set; }
         public bool RepeatUntilStopped { get; set; }
+        public bool? UseSharedCalibration { get; set; }
         public FarmOptions Options { get; set; }
         public string LastOperation { get; set; }
         public string LastDetail { get; set; }
+        public string LastCycleSummary { get; set; }
         public string LastUpdateUtc { get; set; }
         public string LastScreenshot { get; set; }
 
@@ -76,13 +79,11 @@ namespace FarmDesk
     public sealed class ManagerSettings
     {
         public int Version { get; set; }
-        public int ParallelLimit { get; set; }
         public List<FarmCard> Cards { get; set; }
 
         public ManagerSettings()
         {
             Version = 1;
-            ParallelLimit = 1;
             Cards = new List<FarmCard>();
         }
 
@@ -97,12 +98,16 @@ namespace FarmDesk
                 Number = Cards.Select(card => card.Number).DefaultIfEmpty(0).Max() + 1,
                 CreatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
                 Comment = "",
+                RepeatUntilStopped = true,
+                Options = new FarmOptions { Batch = 10, Price = 1 },
                 LastOperation = "Подключено"
             };
             Cards.Add(added);
             return added;
         }
     }
+
+    internal enum CalibrationSource { Automatic, Manual, Shared }
 
     internal sealed class DataStore
     {
@@ -112,6 +117,16 @@ namespace FarmDesk
         public DataStore(string root)
         {
             Root = Path.GetFullPath(root);
+        }
+
+        internal static string FindProfileFolder(string appFolder)
+        {
+            string adjacent = Path.Combine(appFolder, "data");
+            if (File.Exists(Path.Combine(adjacent, "cards.json")) || Directory.Exists(Path.Combine(adjacent, "devices")))
+                return Path.GetFullPath(adjacent);
+
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.GetFullPath(String.IsNullOrEmpty(local) ? adjacent : Path.Combine(local, "HayDayManager", "data"));
         }
 
         internal static void CheckId(string id)
@@ -127,7 +142,6 @@ namespace FarmDesk
             if (result == null) return new ManagerSettings();
             if (result.Version != 1) throw new InvalidDataException("Версия файла карточек не поддерживается.");
             if (result.Cards == null) result.Cards = new List<FarmCard>();
-            result.ParallelLimit = Math.Max(1, Math.Min(8, result.ParallelLimit));
             foreach (FarmCard card in result.Cards)
             {
                 CheckId(card.InstanceId);
@@ -149,6 +163,61 @@ namespace FarmDesk
             return Path.Combine(Root, "devices", id);
         }
 
+        public string CalibrationPath(string id)
+        {
+            return Path.Combine(DeviceFolder(id), "calibration.json");
+        }
+
+        public string CalibrationDraftPath(string id) { return Path.Combine(DeviceFolder(id), "calibration-draft.json"); }
+
+        public string SharedCalibrationPath { get { return Path.Combine(Root, "shared-calibration.json"); } }
+
+        internal FarmCalibration ReadActiveCalibration(FarmCard card, out CalibrationSource source)
+        {
+            if (card.UseSharedCalibration == true)
+            {
+                FarmCalibration shared = ReadReadyCalibration(SharedCalibrationPath, card.RepeatUntilStopped, true);
+                if (shared != null)
+                {
+                    source = CalibrationSource.Shared;
+                    return shared;
+                }
+            }
+            FarmCalibration manual = ReadReadyCalibration(CalibrationPath(card.InstanceId), card.RepeatUntilStopped, false);
+            if (manual != null)
+            {
+                source = CalibrationSource.Manual;
+                return manual;
+            }
+            source = CalibrationSource.Automatic;
+            return ReadDefaultCalibration();
+        }
+
+        private FarmCalibration ReadReadyCalibration(string path, bool repeat, bool shared)
+        {
+            try
+            {
+                var profile = Read<FarmCalibration>(path);
+                if (profile == null) return null;
+                profile.Normalize();
+                if (shared) profile.ValidateShared();
+                return profile.MissingForRun(repeat).Length == 0 && profile.PlotPoints().Length != 0 ? profile : null;
+            }
+            catch (InvalidDataException) { return null; }
+            catch (CycleStop) { return null; }
+        }
+
+        internal static FarmCalibration ReadDefaultCalibration()
+        {
+            using (Stream stream = typeof(FarmCalibration).Assembly.GetManifestResourceStream("FarmDesk.DefaultCalibration"))
+            {
+                if (stream == null) throw new CycleStop("Готовые образцы распознавания отсутствуют в сборке.");
+                var profile = (FarmCalibration)Serializer<FarmCalibration>().ReadObject(stream);
+                profile.Normalize();
+                return profile;
+            }
+        }
+
         public string SaveScreenshot(string id, Bitmap bitmap)
         {
             string folder = Path.Combine(DeviceFolder(id), "screenshots");
@@ -157,6 +226,37 @@ namespace FarmDesk
             string path = Path.Combine(folder, name);
             bitmap.Save(path, ImageFormat.Png);
             return path;
+        }
+
+        public void AppendCycleError(string id, string stage, TimeSpan elapsed, Exception error, string screenshot,
+            string screenshotError)
+        {
+            string folder = DeviceFolder(id);
+            var entry = new CycleErrorEntry
+            {
+                Time = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
+                InstanceId = id,
+                Stage = stage,
+                ElapsedSeconds = Math.Round(elapsed.TotalSeconds, 3),
+                ErrorType = error.GetType().Name,
+                Message = error.Message,
+                StackTrace = error.StackTrace,
+                Screenshot = screenshot,
+                ScreenshotError = screenshotError
+            };
+            using (var record = new MemoryStream())
+            {
+                Serializer<CycleErrorEntry>().WriteObject(record, entry);
+                record.WriteByte((byte)'\n');
+                record.Position = 0;
+                lock (sync)
+                {
+                    Directory.CreateDirectory(folder);
+                    using (var stream = new FileStream(Path.Combine(folder, "errors.jsonl"), FileMode.Append,
+                        FileAccess.Write, FileShare.Read))
+                        record.CopyTo(stream);
+                }
+            }
         }
 
         public T Read<T>(string path) where T : class
@@ -206,6 +306,20 @@ namespace FarmDesk
                 UseSimpleDictionaryFormat = true
             });
         }
+    }
+
+    [DataContract]
+    internal sealed class CycleErrorEntry
+    {
+        [DataMember] public string Time { get; set; }
+        [DataMember] public string InstanceId { get; set; }
+        [DataMember] public string Stage { get; set; }
+        [DataMember] public double ElapsedSeconds { get; set; }
+        [DataMember] public string ErrorType { get; set; }
+        [DataMember] public string Message { get; set; }
+        [DataMember] public string StackTrace { get; set; }
+        [DataMember] public string Screenshot { get; set; }
+        [DataMember] public string ScreenshotError { get; set; }
     }
 
     internal sealed class CycleResult

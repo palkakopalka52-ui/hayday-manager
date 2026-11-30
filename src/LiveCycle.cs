@@ -10,18 +10,18 @@ namespace FarmDesk
 {
     internal sealed class LiveCycle : IDisposable
     {
-        internal const string FieldComplete = "Посев и сбор завершены";
-        internal const string HarvestComplete = "Сбор завершён";
+        private static readonly TimeSpan WheatGrowthTime = TimeSpan.FromMinutes(2);
         private readonly DesktopSurface surface;
         private readonly FarmCalibration calibration;
         private readonly FarmOptions options;
         private readonly NumberReader numbers;
+        private readonly ObjectVision vision;
         private readonly CancellationToken stop;
-        private readonly Action<string> report;
-        private readonly bool fieldOnly;
-        private readonly Point[] points;
+        private readonly Action<string, Bitmap> report;
+        private Point[] points;
         private DateTime nextAdvertisementUtc;
         internal DateTime NextAdvertisementUtc { get { return nextAdvertisementUtc; } }
+        internal int? SiloCapacity { get; set; }
         private Bitmap lastScreen;
         private Point cameraOffset;
         private Point cameraOrigin;
@@ -29,18 +29,19 @@ namespace FarmDesk
         private int reconnects;
         private bool capacityExceeded;
         private string currentStage = "Ищу ферму и грядки";
+        internal string CurrentStage { get { return currentStage; } }
 
         public LiveCycle(DesktopSurface surface, FarmCalibration calibration, FarmOptions options,
-            NumberReader numbers, CancellationToken stop, Action<string> report, bool fieldOnly = false,
+            NumberReader numbers, ObjectVision vision, CancellationToken stop, Action<string, Bitmap> report,
             DateTime nextAdvertisementUtc = default(DateTime))
         {
             this.surface = surface;
             this.calibration = calibration;
             this.options = options;
             this.numbers = numbers;
+            this.vision = vision;
             this.stop = stop;
             this.report = report;
-            this.fieldOnly = fieldOnly;
             this.nextAdvertisementUtc = nextAdvertisementUtc;
             points = calibration.PlotPoints();
         }
@@ -50,73 +51,58 @@ namespace FarmDesk
             return lastScreen == null ? null : (Bitmap)lastScreen.Clone();
         }
 
-        public async Task<CycleResult> RunAsync(bool requireEmptyStart = true, bool sellPlantedOnResume = false)
+        public async Task<CycleResult> RunAsync(bool sellPlantedOnResume = false)
         {
-            string[] missing = calibration.Missing(fieldOnly);
-            if (missing.Length != 0) throw new CycleStop("Нужна калибровка · " + String.Join(", ", missing.Take(5)) + ".");
-            ValidateOptions(options, points.Length, fieldOnly);
+            string[] missing = calibration.Missing();
+            if (missing.Length != 0) throw new CycleStop("Профиль распознавания неполный. " + String.Join(", ", missing.Take(5)) + ".");
+            options.Validate(points.Length);
             var timer = Stopwatch.StartNew();
-            var result = new CycleResult();
+            var result = new CycleResult { RemainingStock = -1 };
             await CloseFullSilo().ConfigureAwait(false);
             await CloseNewspaper().ConfigureAwait(false);
+            await CloseOrders().ConfigureAwait(false);
             bool shopOpen, listingOpen;
             using (Bitmap current = Capture())
             {
                 listingOpen = Matches(current, "listing") && Matches(current, "listingClose");
                 shopOpen = Matches(current, "shop");
             }
-            if (requireEmptyStart && (listingOpen || shopOpen))
-                throw new CycleStop("Перед стартом закрой киоск и покажи пустое поле.");
-            if (listingOpen)
-            {
-                await CloseListing().ConfigureAwait(false);
-                shopOpen = true;
-            }
-            if (shopOpen)
-            {
-                await ReturnToFarm().ConfigureAwait(false);
-                shopOpen = false;
-            }
+            if (listingOpen) await CloseListing().ConfigureAwait(false);
+            if (listingOpen || shopOpen) await ReturnToFarm().ConfigureAwait(false);
 
-            if (!shopOpen)
+            Stage("Ищу ферму и грядки");
+            await WaitForFarm().ConfigureAwait(false);
+            await ClearPlotSelection().ConfigureAwait(false);
+            Plot[] observed = await ObserveField().ConfigureAwait(false);
+            bool alreadySown = sellPlantedOnResume && observed.All(plot => plot.State == "seeded");
+            bool partialPlanting = false;
+            if (!alreadySown)
             {
-                Stage("Ищу ферму и грядки");
-                await WaitForFarm().ConfigureAwait(false);
-                await ClearPlotSelection().ConfigureAwait(false);
-                bool alreadySown = false;
-                int emptyBeforeHarvest = 0;
-                if (!fieldOnly && !requireEmptyStart)
+                if (!observed.Any(plot => plot.State == "seeded" || plot.State == "ripe"))
                 {
-                    using (Bitmap frame = Capture())
+                    result.Sown = await WorkPlots("empty", "seed", "Посев пшеницы").ConfigureAwait(false);
+                    if (result.Sown > 0)
                     {
-                        Plot[] observed = ReadPlots(frame);
-                        alreadySown = sellPlantedOnResume && observed.All(plot => plot.State == null || plot.State == "seeded") &&
-                            observed.Count(plot => plot.State == "seeded") >= Math.Max(1, points.Length - 3);
-                        if (observed.All(plot => plot.State == "empty" || plot.State == "ripe") &&
-                            observed.Any(plot => plot.State == "ripe"))
-                            emptyBeforeHarvest = observed.Count(plot => plot.State == "empty");
+                        Stage("Жду созревания");
+                        await Task.Delay(WheatGrowthTime, stop).ConfigureAwait(false);
                     }
                 }
-                if (!alreadySown && emptyBeforeHarvest == 0)
+
+                Plot[] ready = await WaitForRipe().ConfigureAwait(false);
+                int ripeCount = ready.Count(plot => plot.State == "ripe");
+                if (ripeCount == 0)
                 {
-                    result.Sown = await WorkPlots("empty", "seed", "Посев пшеницы", requireEmpty: requireEmptyStart).ConfigureAwait(false);
-                    Stage("Жду созревания");
-                    if (result.Sown > 0) await Task.Delay(TimeSpan.FromMinutes(2), stop).ConfigureAwait(false);
-                    await WaitForRipe().ConfigureAwait(false);
+                    Stage("Жду повторной попытки посева");
+                    await Task.Delay(TimeSpan.FromSeconds(options.WaitIntervalSeconds), stop).ConfigureAwait(false);
+                    return FinishCycle(result, timer, "Цикл завершён · грядки пустые");
                 }
-                if (fieldOnly)
-                {
-                    result.Harvested = await HarvestPlots(points.Length, new HashSet<int>()).ConfigureAwait(false);
-                    stop.ThrowIfCancellationRequested();
-                    if (result.Harvested != points.Length)
-                        throw new CycleStop("Сбор подтвердился не на всех выбранных грядках.");
-                    result.Duration = timer.Elapsed;
-                    result.FinalStatus = result.Sown > 0 ? FieldComplete : HarvestComplete;
-                    return result;
-                }
-                if (!alreadySown) await HarvestAndReplant(result, emptyBeforeHarvest).ConfigureAwait(false);
-                await ConfirmWholeFieldSown().ConfigureAwait(false);
+                await HarvestAndReplant(result, ripeCount, ready.Count(plot => plot.State == "empty")).ConfigureAwait(false);
+                observed = await ObserveField().ConfigureAwait(false);
+                partialPlanting = observed.Any(plot => plot.State != "seeded");
+                if (!observed.Any(plot => plot.State == "seeded"))
+                    return FinishCycle(result, timer, "Цикл завершён · частичный посев");
             }
+
             await OpenShop().ConfigureAwait(false);
             result.RemainingStock = -1;
             bool shelfFull = false;
@@ -124,24 +110,189 @@ namespace FarmDesk
             {
                 Point? slot = await OpenListing(result, false).ConfigureAwait(false);
                 if (!slot.HasValue) { shelfFull = true; break; }
-                int sold = await PublishWheat(result, slot.Value, 0).ConfigureAwait(false);
+                int sold = await PublishWheat(result, slot.Value, partialPlanting ? options.Reserve : 0).ConfigureAwait(false);
                 if (sold != 0) continue;
                 await CloseListing().ConfigureAwait(false);
                 break;
             }
+            string status = shelfFull ? "Цикл завершён · киоск заполнен" : "Цикл завершён";
+            if (partialPlanting) status += " · частичный посев";
+            return FinishCycle(result, timer, status);
+        }
+
+        private static CycleResult FinishCycle(CycleResult result, Stopwatch timer, string status)
+        {
             result.Duration = timer.Elapsed;
-            result.FinalStatus = shelfFull ? "Цикл завершён · киоск заполнен" : "Цикл завершён";
+            result.FinalStatus = status;
             return result;
         }
 
-        internal static void ValidateOptions(FarmOptions selected, int plotCount, bool fieldOnly)
+        internal async Task<bool> InspectInitialFieldAsync(bool shared, Func<Task> zoomOut, bool automatic)
         {
-            if (!fieldOnly) selected.Validate(plotCount);
-            else if (selected.WaitIntervalSeconds < 2 || selected.WaitIntervalSeconds > 30)
-                throw new CycleStop("Интервал проверки должен быть от 2 до 30 секунд.");
+            Stage(automatic ? "Ищу все видимые грядки" : shared ? "Проверяю поле по киоску" : "Проверяю состояние поля");
+            await CloseOrders().ConfigureAwait(false);
+            bool listingOpen, shopOpen;
+            using (Bitmap current = Capture())
+            {
+                listingOpen = Matches(current, "listing") && Matches(current, "listingClose");
+                shopOpen = Matches(current, "shop");
+            }
+            if (listingOpen) await CloseListing().ConfigureAwait(false);
+            if (listingOpen || shopOpen) await ReturnToFarm(false).ConfigureAwait(false);
+            await WaitForFarm(false, false).ConfigureAwait(false);
+            if (automatic)
+            {
+                await ClearPlotSelection(allowUnmappedGround: true).ConfigureAwait(false);
+                return await InspectAutomaticField(zoomOut).ConfigureAwait(false);
+            }
+            int confirmed = 0;
+            int matchingScaleFrames = 0;
+            int attempts = shared ? 12 : 4;
+            for (int attempt = 0; attempt < attempts; attempt++)
+            {
+                using (Bitmap frame = Capture())
+                {
+                    if (!IsFarmScreen(frame)) throw new CycleStop("Покажи поле и киоск на экране фермы.");
+                    CheckObstacles(frame);
+                    Plot[] observed = shared ? ReadSharedField(frame) : ReadPlots(frame);
+                    confirmed = observed == null ? 0 : observed.Count(plot => plot.State != null);
+                    if (confirmed == points.Length && points.Length != 0)
+                    {
+                        Stage(String.Format("Поле проверено · {0} из {0} грядок", confirmed));
+                        return observed.All(plot => plot.State == "empty");
+                    }
+                    matchingScaleFrames = observed == null ? 0 : matchingScaleFrames + 1;
+                }
+                if (attempt + 1 == attempts || (shared && matchingScaleFrames >= 3)) break;
+                if (shared && matchingScaleFrames == 0)
+                {
+                    if (zoomOut == null)
+                        throw new CycleStop("Включи управление масштабом Hay Day в BlueStacks или выставь масштаб общего шаблона вручную.");
+                    await zoomOut().ConfigureAwait(false);
+                }
+                else await Task.Delay(350, stop).ConfigureAwait(false);
+            }
+            string hint = shared ? " Покажи киоск и весь участок, как на общем шаблоне." : "";
+            throw new CycleStop(String.Format("Подтверждено {0} из {1} грядок.{2}", confirmed, points.Length, hint));
         }
 
-        private async Task WaitForFarm()
+        private async Task<bool> InspectAutomaticField(Func<Task> zoomOut)
+        {
+            int zoomSteps = zoomOut == null ? 0 : 6;
+            DetectedField reference = null;
+            int matchingFrames = 0, misses = 0;
+            bool needsExtraFrame = false, empty = false, confirmed = false;
+            Func<Bitmap, bool> confirm = frame =>
+            {
+                DetectedField layout = IsFarmScreen(frame) ? vision.FindField(frame, stop) : null;
+                if (layout == null)
+                {
+                    if (++misses >= 2) reference = null;
+                    return false;
+                }
+                misses = 0;
+                if (!MatchesFieldLayout(reference, layout))
+                {
+                    reference = layout;
+                    matchingFrames = 0;
+                    needsExtraFrame = false;
+                }
+                matchingFrames++;
+                needsExtraFrame |= layout.Confidence < 850;
+                return matchingFrames >= (needsExtraFrame ? 3 : 2) &&
+                    TryApplyDetectedField(frame, layout, needsExtraFrame, out empty);
+            };
+
+            for (int step = 0; step < zoomSteps; step++)
+            {
+                bool canZoom = true;
+                for (int check = 0; check < 4; check++)
+                {
+                    using (Bitmap frame = Capture())
+                    {
+                        CheckObstacles(frame);
+                        canZoom = IsFarmScreen(frame);
+                        if (!canZoom) break;
+                        confirmed = confirm(frame);
+                        if (confirmed || reference == null) break;
+                    }
+                    await Task.Delay(260, stop).ConfigureAwait(false);
+                }
+                if (confirmed || !canZoom) break;
+                reference = null;
+                misses = 0;
+                Stage("Отдаляю камеру");
+                await zoomOut().ConfigureAwait(false);
+                Stage("Ищу все видимые грядки");
+            }
+            if (!confirmed)
+                await WaitForRecognition(confirm, "Жду подтверждения поля · покажи участок и киоск").ConfigureAwait(false);
+            Stage(String.Format("Поле проверено · {0} грядок", points.Length));
+            return empty;
+        }
+
+        private static bool MatchesFieldLayout(DetectedField reference, DetectedField layout)
+        {
+            return reference != null && layout.Plots.Length == reference.Plots.Length &&
+                Math.Abs(layout.Kiosk.X - reference.Kiosk.X) <= 4 && Math.Abs(layout.Kiosk.Y - reference.Kiosk.Y) <= 4 &&
+                Math.Abs(layout.Kiosk.Width - reference.Kiosk.Width) <= 2 &&
+                layout.Plots.Zip(reference.Plots, (point, first) =>
+                    Math.Abs(point.X - first.X) + Math.Abs(point.Y - first.Y) <= 4).All(close => close);
+        }
+
+        private bool TryApplyDetectedField(Bitmap bitmap, DetectedField layout, bool needsExtraEvidence, out bool empty)
+        {
+            empty = false;
+            if (!IsFarmScreen(bitmap)) return false;
+            Rectangle reference = ScreenVision.Base(bitmap, Marker("stall"));
+            if (layout.Plots.Length == 0 || reference.Width <= 0) return false;
+
+            calibration.FieldTemplateScale = layout.Kiosk.Width / (double)reference.Width;
+            points = layout.Plots;
+            cameraOffset = Point.Empty;
+            cameraScale = 1;
+            cameraOrigin = ScreenVision.Center(layout.Kiosk);
+            Plot[] observed = ReadPlotsAt(bitmap, Point.Empty);
+            if (!FieldRecognized(observed)) return false;
+            if (needsExtraEvidence)
+            {
+                Plot[] templates = ReadPlotsAt(bitmap, Point.Empty, false);
+                if (templates.Count(plot => plot.State != null) * 2 < points.Length) return false;
+                int verified = observed.Count(plot => templates[plot.Index].State != null ||
+                    ((plot.State == "ripe" || plot.State == "empty") && ReadCropColor(bitmap, points[plot.Index]) == plot.State));
+                if (verified < MinimumKnownPlots(points.Length)) return false;
+            }
+
+            VisualMarker kiosk = ScreenVision.Make(bitmap, layout.Kiosk);
+            calibration.Markers["stall"] = kiosk;
+            calibration.Markers["anchor"] = kiosk;
+            calibration.Plots = points.Select(point => VisualRegion.FromRectangle(
+                new Rectangle(point.X - 2, point.Y - 2, 4, 4), bitmap.Width, bitmap.Height)).ToList();
+            options.Reserve = Math.Max(options.Reserve, points.Length);
+            empty = observed.All(plot => plot.State == null || plot.State == "empty");
+            return true;
+        }
+
+        private Plot[] ReadSharedField(Bitmap bitmap)
+        {
+            VisualMarker stall = Marker("stall");
+            Rectangle expected = ScreenVision.Base(bitmap, stall);
+            Rectangle? found = ScreenVision.Locate(bitmap, stall, expected, Math.Max(bitmap.Width, bitmap.Height), 19);
+            if (!found.HasValue) return null;
+
+            cameraOrigin = ScreenVision.Center(expected);
+            cameraScale = 1;
+            Point center = ScreenVision.Center(found.Value);
+            Point offset = new Point(center.X - cameraOrigin.X, center.Y - cameraOrigin.Y);
+            Rectangle bounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+            if (points.Any(point => !bounds.Contains(Transform(point, offset)))) return null;
+            cameraOffset = offset;
+            Plot[] templated = ReadPlotsAt(bitmap, offset, false);
+            if (templated.Count(plot => plot.State != null) * 3 < points.Length * 2) return templated;
+            return ReadPlotsAt(bitmap, offset);
+        }
+
+        private async Task WaitForFarm(bool locateCamera = true, bool allowReconnect = true)
         {
             var timer = Stopwatch.StartNew();
             while (timer.Elapsed.TotalSeconds < 60)
@@ -150,10 +301,25 @@ namespace FarmDesk
                 {
                     if (IsFarmScreen(bitmap))
                     {
+                        if (!locateCamera) return;
                         try { FindOffset(bitmap); return; }
-                        catch (CameraNotFound) { if (timer.Elapsed.TotalSeconds > 10) throw; }
+                        catch (CameraNotFound) { }
+                        if (timer.Elapsed.TotalSeconds > 10)
+                        {
+                            await WaitForRecognition(frame =>
+                            {
+                                if (!IsFarmScreen(frame)) return false;
+                                FindOffset(frame);
+                                return true;
+                            }, "Жду, пока ориентир поля станет виден").ConfigureAwait(false);
+                            return;
+                        }
                     }
-                    if (Matches(bitmap, "offline")) await Reconnect(bitmap).ConfigureAwait(false);
+                    else if (Matches(bitmap, "offline"))
+                    {
+                        if (!allowReconnect) throw new CycleStop("Потеряно соединение. Вернись на ферму перед стартом.");
+                        await Reconnect(bitmap).ConfigureAwait(false);
+                    }
                     else if (timer.Elapsed.TotalSeconds > 8 && !Matches(bitmap, "loading"))
                         throw new CycleStop("Неизвестный экран при загрузке фермы.");
                 }
@@ -162,14 +328,46 @@ namespace FarmDesk
             throw new CycleStop("Игровой экран не распознан за минуту.");
         }
 
-        private async Task WaitForRipe()
+        private async Task<Plot[]> ObserveField()
         {
+            Plot[] visible = null;
+            await WaitForRecognition(frame =>
+            {
+                Plot[] plots = ReadPlots(frame);
+                if (!FieldRecognized(plots)) return false;
+                visible = plots;
+                return true;
+            }, "Жду, пока грядки станут видны").ConfigureAwait(false);
+            return visible;
+        }
+
+        private bool FieldRecognized(Plot[] plots)
+        {
+            return plots.Count(plot => plot.State != null) >= MinimumKnownPlots(points.Length);
+        }
+
+        private static int MinimumKnownPlots(int total)
+        {
+            return total >= 10 ? total - Math.Max(2, total / 10) : total;
+        }
+
+        internal static bool CanFinishWaiting(int total, int known, int growing, int ripe, bool growthTimeElapsed)
+        {
+            return known >= MinimumKnownPlots(total) && (growing == 0 || (growthTimeElapsed && ripe > 0));
+        }
+
+        private async Task<Plot[]> WaitForRipe()
+        {
+            Stage("Жду созревания");
             var timer = Stopwatch.StartNew();
-            var ripe = new HashSet<int>();
             bool paused = false;
-            bool clearedMatureMenu = false;
-            int mostlyRipeFrames = 0;
-            while (timer.Elapsed.TotalMinutes < 8)
+            bool waitingForField = false;
+            int clearAttempts = 0;
+            TimeSpan checkInterval = TimeSpan.FromSeconds(options.WaitIntervalSeconds);
+            TimeSpan nextClearAttempt = checkInterval;
+            int usableFrames = 0;
+            const string waiting = "Жду подтверждения созревания · проверь видимость поля";
+            while (true)
             {
                 if (!surface.IsForeground())
                 {
@@ -178,7 +376,7 @@ namespace FarmDesk
                     {
                         Stage("Жду возврата в BlueStacks");
                         timer.Stop();
-                        ripe.Clear();
+                        usableFrames = 0;
                         paused = true;
                     }
                     await Task.Delay(500, stop).ConfigureAwait(false);
@@ -186,7 +384,7 @@ namespace FarmDesk
                 }
                 if (paused)
                 {
-                    Stage("Жду созревания");
+                    Stage(waitingForField ? waiting : "Жду созревания");
                     timer.Start();
                     paused = false;
                 }
@@ -196,73 +394,91 @@ namespace FarmDesk
                     {
                         await Reconnect(bitmap).ConfigureAwait(false);
                         await WaitForFarm().ConfigureAwait(false);
-                        ripe.Clear();
+                        usableFrames = 0;
                     }
                     else
                     {
                         Plot[] visible = null;
                         try { visible = ReadPlots(bitmap); }
-                        catch (CameraNotFound) { ripe.Clear(); }
-                        foreach (Plot plot in visible ?? new Plot[0])
+                        catch (CameraNotFound) { }
+                        int known = visible == null ? 0 : visible.Count(plot => plot.State != null);
+                        int growing = visible == null ? 0 : visible.Count(plot => plot.State == "seeded");
+                        int ripe = visible == null ? 0 : visible.Count(plot => plot.State == "ripe");
+                        bool usable = visible != null && CanFinishWaiting(points.Length, known, growing, ripe,
+                            timer.Elapsed >= WheatGrowthTime);
+                        usableFrames = usable ? usableFrames + 1 : 0;
+                        if (usable && (usableFrames >= 2 || (known == points.Length && growing == 0)))
+                            return visible;
+                        if (!waitingForField && timer.Elapsed.TotalMinutes >= 8)
                         {
-                            if (plot.State == "ripe") ripe.Add(plot.Index);
-                            else if (plot.State != null) ripe.Remove(plot.Index);
+                            Stage(waiting, bitmap);
+                            waitingForField = true;
                         }
-                        if (ripe.Count == points.Length) return;
-                        bool mostlyRipe = visible != null && points.Length >= 10 &&
-                            visible.Count(plot => plot.State == "ripe") >= points.Length - 2 &&
-                            visible.All(plot => plot.State == null || plot.State == "ripe");
-                        mostlyRipeFrames = mostlyRipe ? mostlyRipeFrames + 1 : 0;
-                        if (mostlyRipeFrames >= 2) return;
-                        if (ripe.Count > 0 && !clearedMatureMenu)
+                        if (!usable && (ripe > 0 || known < MinimumKnownPlots(points.Length)) &&
+                            !waitingForField && clearAttempts < 2 && timer.Elapsed >= nextClearAttempt)
                         {
                             await ClearPlotSelection().ConfigureAwait(false);
-                            clearedMatureMenu = true;
+                            clearAttempts++;
+                            nextClearAttempt = timer.Elapsed + TimeSpan.FromSeconds(20);
                         }
                     }
                 }
-                await Task.Delay(TimeSpan.FromSeconds(options.WaitIntervalSeconds), stop).ConfigureAwait(false);
+                await Task.Delay(checkInterval, stop).ConfigureAwait(false);
             }
-            throw new CycleStop("Грядки не распознаны как спелые за восемь минут.");
         }
 
         private async Task<int> WorkPlots(string state, string tool, string operation, int limit = Int32.MaxValue,
-            bool requireEmpty = false, HashSet<int> visited = null)
+            HashSet<int> visited = null)
         {
             var visible = new Plot[points.Length];
             int samples = 0;
-            await WaitFor(marked =>
+            await WaitForRecognition(marked =>
             {
                 foreach (Plot plot in ReadPlots(marked))
                     if (plot.State != null) visible[plot.Index] = plot;
                 samples++;
                 if (visible.All(plot => plot != null)) return true;
-                return !requireEmpty && points.Length >= 10 && visible.Count(plot => plot != null) >= points.Length - 2
+                return points.Length >= 10 && visible.Count(plot => plot != null) >= MinimumKnownPlots(points.Length)
                     && (visible.Any(plot => plot != null && plot.State == state) || (state == "empty" && samples >= 5));
-            }, "Состояние участка закрыто или не распознано.", 30).ConfigureAwait(false);
-            if (requireEmpty && visible.Any(plot => plot.State != "empty"))
-                throw new CycleStop("Перед стартом очисти все грядки в выбранной области.");
+            }, "Жду видимые грядки для прохода").ConfigureAwait(false);
             Plot[] candidates = visible.Where(plot => plot != null && plot.State == state &&
                 (visited == null || !visited.Contains(plot.Index))).ToArray();
             Plot[] initial = candidates.Take(limit).ToArray();
             if (initial.Length == 0) return 0;
             Stage(operation);
-            using (Bitmap before = Capture())
-                if (!ScreenVision.Matches(before, Marker(tool), 11))
-                {
-                    Point point = PlotPoint(before, initial[0].Index, FindOffset(before));
-                    await Tap(AimPlot(before, state, point)).ConfigureAwait(false);
-                }
+            Point? target = null;
+            await WaitForRecognition(frame =>
+            {
+                if (!IsFarmScreen(frame)) return false;
+                Point offset = FindOffset(frame);
+                Plot[] current = ReadPlotsAt(frame, offset);
+                if (!FieldRecognized(current)) return false;
+                initial = initial.Where(plot => current[plot.Index].State == state).ToArray();
+                if (initial.Length == 0) return true;
+                Point point = PlotPoint(frame, initial[0].Index, offset);
+                if (LocateTool(frame, tool, point).HasValue) return true;
+                target = AimPlot(frame, state, point);
+                return target.HasValue;
+            }, "Жду видимую грядку для выбора инструмента").ConfigureAwait(false);
+            if (initial.Length == 0) return 0;
+            if (target.HasValue) await Tap(target.Value).ConfigureAwait(false);
             int first = initial[0].Index;
+            bool sowing = tool == "seed";
             bool alreadyEmpty = false;
-            await WaitFor(marked =>
+            bool toolFound = await WaitFor(marked =>
             {
                 Point point = PlotPoint(marked, first, FindOffset(marked));
                 if (LocateTool(marked, tool, point).HasValue) return true;
                 alreadyEmpty = visited != null && LocateTool(marked, "seed", point).HasValue;
                 return alreadyEmpty;
             },
-                "Инструмент грядки не распознан. Проверь точку его захвата.").ConfigureAwait(false);
+                "Инструмент грядки не распознан. Проверь точку его захвата.", allowTimeout: true).ConfigureAwait(false);
+            if (!toolFound)
+            {
+                await ClearPlotSelection().ConfigureAwait(false);
+                await ObserveField().ConfigureAwait(false);
+                return 0;
+            }
             if (alreadyEmpty)
             {
                 visited.Add(first);
@@ -270,49 +486,60 @@ namespace FarmDesk
                 return 0;
             }
 
-            Point[] route;
-            using (Bitmap bitmap = Capture())
+            Point[] route = null;
+            await WaitForRecognition(bitmap =>
             {
+                if (!IsFarmScreen(bitmap)) return false;
                 var marker = Marker(tool);
                 Rectangle expectedGrip = ScreenVision.Base(bitmap, marker);
                 Point cameraOffset = FindOffset(bitmap);
                 Rectangle? grip = LocateTool(bitmap, tool, PlotPoint(bitmap, first, cameraOffset));
-                if (!grip.HasValue) throw new CycleStop("Инструмент исчез перед жестом.");
-                if (tool != "sickle") grip = ObjectVision.Find(bitmap, marker, grip.Value, 8, stop) ?? grip;
+                if (!grip.HasValue) return true;
                 var popupOffset = new Point(grip.Value.X - expectedGrip.X, grip.Value.Y - expectedGrip.Y);
-                if (tool == "seed" && calibration.Counters.ContainsKey("seedStock") &&
-                    ReadNumber(bitmap, "seedStock", popupOffset) < initial.Length)
-                    throw new CycleStop("Недостаточно семян для выбранных грядок.");
+                if (sowing && calibration.Counters.ContainsKey("seedStock"))
+                {
+                    int stock = ReadNumber(bitmap, "seedStock", popupOffset);
+                    if (stock == 0) return true;
+                    initial = initial.Take(stock).ToArray();
+                }
+                var targets = initial.Select(plot => new
+                {
+                    Plot = plot,
+                    Point = AimPlot(bitmap, state, PlotPoint(bitmap, plot.Index, cameraOffset))
+                }).Where(targetPoint => targetPoint.Point.HasValue).ToArray();
+                if (targets.Length == 0) return true;
+
+                initial = targets.Select(targetPoint => targetPoint.Plot).ToArray();
                 route = new[] { ScreenVision.Center(grip.Value) }
-                    .Concat(initial.Select(plot => AimPlot(bitmap, state, PlotPoint(bitmap, plot.Index, cameraOffset)))).ToArray();
-            }
+                    .Concat(targets.Select(targetPoint => targetPoint.Point.Value)).ToArray();
+                return true;
+            }, "Жду видимый участок для жеста").ConfigureAwait(false);
+            if (route == null) return 0;
             await surface.DragAsync(calibration.Viewport, route, stop).ConfigureAwait(false);
             await CloseNewspaper().ConfigureAwait(false);
+            await CloseOrders().ConfigureAwait(false);
             if (tool == "sickle")
             {
                 await Task.Delay(240, stop).ConfigureAwait(false);
                 capacityExceeded = await CloseFullSilo().ConfigureAwait(false);
             }
             await ClearPlotSelection().ConfigureAwait(false);
-            var changed = new HashSet<int>();
-            int verificationFrames = 0;
-            string expected = state == "empty" ? "seeded" : "empty";
-            await WaitFor(marked =>
+            using (Bitmap frame = Capture())
             {
-                Plot[] after = ReadPlots(marked);
-                verificationFrames++;
+                Plot[] after;
+                try { after = ReadPlots(frame); }
+                catch (CameraNotFound) { return 0; }
+                string expected = sowing ? "seeded" : "empty";
+                int changed = 0;
                 foreach (Plot plot in candidates)
                 {
-                    if (after[plot.Index].State == expected ||
-                        (state == "empty" && after[plot.Index].State == "ripe")) changed.Add(plot.Index);
-                    else if (after[plot.Index].State != null) changed.Remove(plot.Index);
+                    string current = after[plot.Index].State;
+                    if (current != expected && !(sowing && current == "ripe")) continue;
+                    if (visited != null) visited.Add(plot.Index);
+                    changed++;
                 }
-                return capacityExceeded || initial.All(plot => changed.Contains(plot.Index)) ||
-                    (visited != null && changed.Count > 0 && verificationFrames >= 6);
-            }, state == "empty" ? "Посев не подтверждён по всем выбранным грядкам."
-                : "Сбор не подтверждён по всем выбранным грядкам.", 30, tool == "sickle").ConfigureAwait(false);
-            if (visited != null) visited.UnionWith(changed);
-            return changed.Count;
+                return changed;
+            }
         }
 
         private async Task<bool> CloseFullSilo()
@@ -332,10 +559,23 @@ namespace FarmDesk
             await WaitFor(IsFarmScreen, "После закрытия газеты ферма не видна.").ConfigureAwait(false);
         }
 
-        private Point AimPlot(Bitmap image, string state, Point point)
+        private async Task CloseOrders()
+        {
+            using (Bitmap frame = Capture())
+                if (!IsOrdersScreen(frame)) return;
+            await CloseCounterPanel("orders", "ordersClose", "Жду крестик окна заказов").ConfigureAwait(false);
+            await WaitForRecognition(IsFarmScreen, "Жду возвращения на ферму после закрытия заказов").ConfigureAwait(false);
+        }
+
+        private bool IsOrdersScreen(Bitmap frame)
+        {
+            return Matches(frame, "orders") && Matches(frame, "ordersClose");
+        }
+
+        private Point? AimPlot(Bitmap image, string state, Point point)
         {
             VisualMarker tile = Marker(state);
-            Rectangle expected = ScaleAroundCenter(ScreenVision.At(image, tile, point));
+            Rectangle expected = ScaleAroundCenter(ScreenVision.At(image, tile, point), FieldTemplateScale());
             if (ScreenVision.Distance(image, tile, expected) <= 20) return point;
             if (state == "empty")
             {
@@ -343,27 +583,82 @@ namespace FarmDesk
                 if (ReadCropColor(image, left) == "empty") return left;
             }
             Rectangle? detected = ScreenVision.Locate(image, tile, expected, 12, 24);
-            return detected.HasValue ? ScreenVision.Center(detected.Value) : point;
+            if (detected.HasValue) return ScreenVision.Center(detected.Value);
+            return ReadCropColor(image, point) == state ? (Point?)point : null;
         }
 
-        private async Task ClearPlotSelection()
+        private async Task ClearPlotSelection(bool allowUnmappedGround = false)
         {
             VisualMarker marker = Marker("clearSelection");
-            if (marker == null) return;
+            bool automatic = allowUnmappedGround || calibration.FieldTemplateScale > 0;
+            if (marker == null && !automatic) return;
             await Task.Delay(280, stop).ConfigureAwait(false);
+            Point? target = null;
             using (Bitmap frame = Capture())
             {
                 if (Matches(frame, "full")) return;
                 CheckObstacles(frame);
-                Point offset;
-                try { offset = FindOffset(frame); }
-                catch (CameraNotFound) { return; }
-                Rectangle ground = Transform(ScreenVision.Base(frame, marker), offset);
-                Rectangle? visibleGround = ScreenVision.Locate(frame, marker, ground, 5, 18);
-                if (!visibleGround.HasValue) return;
-                await Tap(ScreenVision.Center(visibleGround.Value)).ConfigureAwait(false);
+                if (!IsFarmScreen(frame) || !HasPlotMenu(frame)) return;
+                if (marker != null)
+                {
+                    try
+                    {
+                        Rectangle ground = Transform(ScreenVision.Base(frame, marker), FindOffset(frame));
+                        Rectangle? match = ScreenVision.Locate(frame, marker, ground, 5, 18);
+                        if (match.HasValue) target = ScreenVision.Center(match.Value);
+                    }
+                    catch (CameraNotFound) { }
+                }
+                if (!target.HasValue && automatic) target = FindClearGround(frame);
             }
+            if (!target.HasValue) return;
+            await Tap(target.Value).ConfigureAwait(false);
             await CloseNewspaper().ConfigureAwait(false);
+        }
+
+        private bool HasPlotMenu(Bitmap frame)
+        {
+            VisualMarker timer = Marker("cropTimer");
+            if (timer != null && ScreenVision.Locate(frame, timer, ScreenVision.Base(frame, timer), 255, 13).HasValue)
+                return true;
+            var area = Rectangle.FromLTRB(frame.Width / 15, frame.Height / 9, frame.Width * 14 / 15, frame.Height * 8 / 9);
+            return vision.FindSprite(frame, "sickle", area, stop).HasValue || vision.FindSprite(frame, "seed", area, stop).HasValue;
+        }
+
+        internal static Point? FindClearGround(Bitmap frame)
+        {
+            Point? best = null;
+            int bestSpread = 55;
+            for (int y = frame.Height / 6; y < frame.Height * 3 / 4; y += 12)
+                for (int x = frame.Width / 7; x < frame.Width * 6 / 7; x += 12)
+                {
+                    var candidate = new Point(x, y);
+                    int spread = ClearGroundSpread(frame, candidate);
+                    if (spread >= bestSpread) continue;
+                    best = candidate;
+                    bestSpread = spread;
+                }
+            return best;
+        }
+
+        private static int ClearGroundSpread(Bitmap frame, Point point)
+        {
+            int minRed = 255, minGreen = 255, minBlue = 255;
+            int maxRed = 0, maxGreen = 0, maxBlue = 0;
+            for (int y = point.Y - 15; y <= point.Y + 15; y += 3)
+                for (int x = point.X - 15; x <= point.X + 15; x += 3)
+                {
+                    Color pixel = frame.GetPixel(x, y);
+                    if (pixel.R < 50 || pixel.R > 160 || pixel.G < 105 || pixel.G - pixel.R < 24 || pixel.G - pixel.B < 54)
+                        return Int32.MaxValue;
+                    minRed = Math.Min(minRed, pixel.R);
+                    minGreen = Math.Min(minGreen, pixel.G);
+                    minBlue = Math.Min(minBlue, pixel.B);
+                    maxRed = Math.Max(maxRed, pixel.R);
+                    maxGreen = Math.Max(maxGreen, pixel.G);
+                    maxBlue = Math.Max(maxBlue, pixel.B);
+                }
+            return maxRed - minRed + maxGreen - minGreen + maxBlue - minBlue;
         }
 
         private async Task OpenShop()
@@ -379,7 +674,7 @@ namespace FarmDesk
                 Rectangle target = Transform(reference, offset);
                 Rectangle nearby = new Rectangle(ScreenVision.Center(target).X - reference.Width / 2,
                     ScreenVision.Center(target).Y - reference.Height / 2, reference.Width, reference.Height);
-                Rectangle? detected = ObjectVision.Find(bitmap, stall, nearby, 65, stop, "stall")
+                Rectangle? detected = vision.Find(bitmap, stall, nearby, 65, stop, "stall")
                     ?? ScreenVision.Locate(bitmap, stall, target, 65, 19)
                     ?? ScreenVision.Locate(bitmap, stall, nearby, 65, 19)
                     ?? ScreenVision.Locate(bitmap, stall, nearby, 10, 33);
@@ -390,7 +685,7 @@ namespace FarmDesk
                 boothOffset = new Point(storefront.X - origin.X, storefront.Y - origin.Y);
             }
             await Tap(storefront).ConfigureAwait(false);
-            await WaitFor(marked => Matches(marked, "shop"), "Собственный киоск не распознан.").ConfigureAwait(false);
+            await WaitForRecognition(frame => Matches(frame, "shop"), "Жду открытия киоска").ConfigureAwait(false);
             cameraOffset = boothOffset;
         }
 
@@ -403,7 +698,7 @@ namespace FarmDesk
                 if (free.HasValue)
                 {
                     await Tap(free.Value).ConfigureAwait(false);
-                    await WaitFor(marked => Matches(marked, "listing"), "Форма продажи не распознана.").ConfigureAwait(false);
+                    await SelectSiloTab().ConfigureAwait(false);
                     return free.Value;
                 }
                 if (!waitForSlot) return null;
@@ -413,16 +708,52 @@ namespace FarmDesk
             throw new CycleStop("За три минуты не появилось распознанных свободных ячеек киоска.");
         }
 
-        private async Task ReturnToFarm()
+        private async Task SelectSiloTab()
         {
-            await TapMark("shopClose").ConfigureAwait(false);
-            await WaitForFarm().ConfigureAwait(false);
+            Stage("Проверяю вкладку киоска");
+            Rectangle? button = null;
+            await WaitForRecognition(frame =>
+            {
+                if (!Matches(frame, "listing")) return false;
+                if (MatchesStorageTitle(frame, "siloLabel")) return true;
+                if (!MatchesStorageTitle(frame, "barnLabel")) return false;
+                VisualMarker tab = Marker("siloTab");
+                button = tab == null ? null : ScreenVision.Locate(frame, tab, ScreenVision.Base(frame, tab), 2, 17);
+                return button.HasValue;
+            }, "Жду подтверждения вкладки киоска").ConfigureAwait(false);
+            if (!button.HasValue) return;
+
+            Stage("Открываю силос");
+            await Tap(ScreenVision.Center(button.Value)).ConfigureAwait(false);
+            await WaitForRecognition(frame => Matches(frame, "listing") && MatchesStorageTitle(frame, "siloLabel"),
+                "Жду открытия силоса").ConfigureAwait(false);
         }
 
-        private async Task HarvestAndReplant(CycleResult result, int emptyBeforeHarvest)
+        private bool MatchesStorageTitle(Bitmap frame, string key)
+        {
+            VisualMarker title = Marker(key);
+            if (title == null) return false;
+            Rectangle area = ScreenVision.Base(frame, title);
+            const int threshold = 12;
+            if (ScreenVision.Distance(frame, title, area) <= threshold) return true;
+
+            // The game centers the title together with the changing item counter.
+            int radius = frame.Width / 24;
+            area.Offset(-radius, 0);
+            for (int offset = -radius; offset <= radius; offset++, area.X++)
+                if (ScreenVision.Distance(frame, title, area) <= threshold) return true;
+            return false;
+        }
+
+        private async Task ReturnToFarm(bool locateCamera = true)
+        {
+            await CloseCounterPanel("shop", "shopClose", "Жду крестик киоска").ConfigureAwait(false);
+            await WaitForFarm(locateCamera).ConfigureAwait(false);
+        }
+
+        private async Task HarvestAndReplant(CycleResult result, int remaining, int emptyBeforeHarvest)
         {
             const int wheatPerPlot = 2;
-            int remaining = points.Length - emptyBeforeHarvest;
             var visited = new HashSet<int>();
             bool readSilo = Marker("shopClose") != null && Marker("listingClose") != null &&
                 calibration.Counters.ContainsKey("silo");
@@ -433,21 +764,14 @@ namespace FarmDesk
                     free = await HarvestSpace(result, remaining * wheatPerPlot).ConfigureAwait(false);
                 if (free < wheatPerPlot) throw new CycleStop("В силосе нет места для урожая при заданном запасе семян.");
                 capacityExceeded = false;
-                int count = await HarvestPlots(Math.Min(remaining, free / wheatPerPlot), visited).ConfigureAwait(false);
+                int planned = Math.Min(remaining, free / wheatPerPlot);
+                int count = await HarvestBatch(planned, visited).ConfigureAwait(false);
                 bool wasFull = capacityExceeded;
+                if (wasFull) SiloCapacity = null;
                 capacityExceeded = false;
-                if (count == 0 && wasFull)
-                {
-                    free = 0;
-                    continue;
-                }
-                if (count == 0)
-                {
-                    result.Replanted += await WorkPlots("empty", "seed", "Повторный посев").ConfigureAwait(false);
-                    break;
-                }
                 result.Harvested += count;
                 remaining = Math.Max(0, remaining - count);
+
                 int planted = 0;
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
@@ -455,88 +779,132 @@ namespace FarmDesk
                     if (next == 0) break;
                     planted += next;
                 }
+                result.Replanted += planted;
+
+                if (count < planned)
+                {
+                    if (count == 0 && planted == 0)
+                        await Task.Delay(TimeSpan.FromSeconds(options.WaitIntervalSeconds), stop).ConfigureAwait(false);
+                    break;
+                }
+
                 bool uncertainCapacity = planted != count + emptyBeforeHarvest;
                 emptyBeforeHarvest = 0;
-                result.Replanted += planted;
                 free = wasFull || uncertainCapacity ? 0 : free - count * wheatPerPlot + planted;
             }
         }
 
-        private async Task ConfirmWholeFieldSown()
+        private async Task<int> HarvestBatch(int limit, HashSet<int> visited)
         {
-            var planted = new HashSet<int>();
-            await WaitFor(frame =>
+            try
             {
-                foreach (Plot plot in ReadPlots(frame))
-                {
-                    if (plot.State == "seeded") planted.Add(plot.Index);
-                    else if (plot.State != null) planted.Remove(plot.Index);
-                }
-                return planted.Count == points.Length;
-            }, "Перед продажей всего остатка не удалось подтвердить посев всех грядок.", 45).ConfigureAwait(false);
-        }
-
-        private async Task<int> HarvestPlots(int limit, HashSet<int> visited)
-        {
-            int count = 0;
-            while (count < limit)
-            {
-                int before = visited.Count;
-                int harvested = 0;
-                bool fullDuringGroup = false;
-                try
-                {
-                    harvested = await WorkPlots("ripe", "sickle", "Сбор урожая",
-                        limit - count, visited: visited).ConfigureAwait(false);
-                }
-                catch (SiloFull) { fullDuringGroup = true; }
-                if (fullDuringGroup)
-                {
-                    capacityExceeded = await CloseFullSilo().ConfigureAwait(false);
-                    if (!capacityExceeded) throw new SiloFull();
-                    break;
-                }
-                if (harvested == 0 && visited.Count == before) break;
-                count += harvested;
-                if (capacityExceeded) break;
+                return await WorkPlots("ripe", "sickle", "Сбор урожая", limit, visited).ConfigureAwait(false);
             }
-            return count;
+            catch (SiloFull) { }
+            capacityExceeded = await CloseFullSilo().ConfigureAwait(false);
+            if (!capacityExceeded) throw new SiloFull();
+            return 0;
         }
 
         private async Task<int> HarvestSpace(CycleResult result, int required)
         {
             await OpenShop().ConfigureAwait(false);
             Point? slot = await OpenListing(result, true).ConfigureAwait(false);
+            Stage(SiloCapacity.HasValue ? "Проверяю запас пшеницы" : "Считываю вместимость силоса");
             int free;
+            int? wheatStock;
             using (Bitmap bitmap = Capture())
             {
-                if (!Matches(bitmap, "listing")) throw new CycleStop("Форма продажи закрылась при проверке силоса.");
-                Tuple<int, int> capacity = numbers.ReadCapacity(bitmap, calibration.Counters["silo"], stop);
-                free = capacity.Item2 - capacity.Item1;
+                if (!Matches(bitmap, "listing") || !MatchesStorageTitle(bitmap, "siloLabel"))
+                    throw new CycleStop("Силос не виден при проверке заполненности.");
+                free = ReadHarvestFreeSpace(bitmap, out wheatStock);
             }
             while (true)
             {
                 if (free >= required) { await CloseListing().ConfigureAwait(false); break; }
                 Stage("Освобождаю место в силосе для урожая");
-                int sold = await PublishWheat(result, slot.Value, options.Reserve).ConfigureAwait(false);
+                int sold = await PublishWheat(result, slot.Value, options.Reserve, wheatStock).ConfigureAwait(false);
                 if (sold == 0) { await CloseListing().ConfigureAwait(false); break; }
                 free += sold;
                 if (free >= required) break;
                 slot = await OpenListing(result, free < 2).ConfigureAwait(false);
                 if (!slot.HasValue) break;
+                wheatStock = result.RemainingStock;
             }
             await ReturnToFarm().ConfigureAwait(false);
             return free;
         }
 
-        private async Task CloseListing()
+        private int ReadHarvestFreeSpace(Bitmap bitmap, out int? wheatStock)
         {
-            await TapMark("listingClose").ConfigureAwait(false);
-            await WaitFor(marked => Matches(marked, "shop"), "После закрытия формы не виден киоск.").ConfigureAwait(false);
+            wheatStock = null;
+            if (SiloCapacity.HasValue)
+            {
+                try
+                {
+                    int stock = ReadWheatStock(bitmap);
+                    if (stock <= SiloCapacity.Value)
+                    {
+                        wheatStock = stock;
+                        return SiloCapacity.Value - stock;
+                    }
+                }
+                catch (CycleStop) { }
+            }
+
+            Tuple<int, int> capacity = numbers.ReadCapacity(bitmap, calibration.Counters["silo"], stop);
+            SiloCapacity = capacity.Item2;
+            if (capacity.Item1 == 0) wheatStock = 0;
+            return capacity.Item2 - capacity.Item1;
         }
 
-        private async Task<int> PublishWheat(CycleResult result, Point slot, int reserve)
+        private async Task CloseListing()
         {
+            await CloseCounterPanel("listing", "listingClose", "Жду крестик формы продажи").ConfigureAwait(false);
+            await WaitForRecognition(frame => Matches(frame, "shop"), "Жду возврата в киоск").ConfigureAwait(false);
+        }
+
+        private async Task CloseCounterPanel(string panel, string key, string waiting)
+        {
+            VisualMarker marker = Marker(key);
+            if (marker == null) throw new CycleStop("Не настроена кнопка. " + key);
+            Point target = Point.Empty;
+            await WaitForRecognition(frame =>
+            {
+                if (!Matches(frame, panel)) return false;
+                Rectangle? button = ScreenVision.Locate(frame, marker, ScreenVision.Base(frame, marker), 6, 17);
+                if (!button.HasValue) return false;
+                target = ScreenVision.Center(button.Value);
+                return true;
+            }, waiting).ConfigureAwait(false);
+            await Tap(target).ConfigureAwait(false);
+        }
+
+        private Rectangle? FindInventoryWheat(Bitmap bitmap)
+        {
+            VisualMarker marker = Marker("wheat");
+            Rectangle expected = ScreenVision.Base(bitmap, marker);
+            return ScreenVision.Locate(bitmap, marker, expected, 6, 17)
+                ?? vision.FindSprite(bitmap, "wheat", Rectangle.Inflate(expected, 18, 18), stop)
+                ?? vision.Find(bitmap, marker, expected, 12, stop);
+        }
+
+        private int ReadWheatStock(Bitmap bitmap, Rectangle? found = null)
+        {
+            Rectangle? wheat = found ?? FindInventoryWheat(bitmap);
+            if (!wheat.HasValue) throw new CycleStop("Пшеница в силосе не найдена.");
+            Point expected = ScreenVision.Center(ScreenVision.Base(bitmap, Marker("wheat")));
+            Point center = ScreenVision.Center(wheat.Value);
+            return ReadNumber(bitmap, "stock", new Point(center.X - expected.X, center.Y - expected.Y));
+        }
+
+        private async Task<int> PublishWheat(CycleResult result, Point slot, int reserve, int? wheatStock = null)
+        {
+            if (wheatStock.HasValue && wheatStock.Value <= reserve)
+            {
+                result.RemainingStock = wheatStock.Value;
+                return 0;
+            }
             Stage("Настраиваю партию и цену");
             using (Bitmap frame = Capture())
             {
@@ -544,21 +912,21 @@ namespace FarmDesk
                 surface.MovePointer(calibration.Viewport, new Point(443, 350));
             }
             await Task.Delay(260, stop).ConfigureAwait(false);
+            Rectangle wheat;
             using (Bitmap bitmap = Capture())
             {
                 if (!Matches(bitmap, "listing")) throw new CycleStop("Форма продажи не распознана.");
-                VisualMarker wheat = Marker("wheat");
-                Rectangle expected = ScreenVision.Base(bitmap, wheat);
-                Rectangle? found = ObjectVision.Find(bitmap, wheat, expected, 12, stop);
-                if (!found.HasValue && !Matches(bitmap, "wheat")) throw new CycleStop("Пшеница в силосе не найдена.");
-                await Tap(ScreenVision.Center(found ?? expected)).ConfigureAwait(false);
+                Rectangle? found = FindInventoryWheat(bitmap);
+                if (!found.HasValue) throw new CycleStop("Пшеница в силосе не найдена.");
+                wheat = found.Value;
+                await Tap(ScreenVision.Center(wheat)).ConfigureAwait(false);
             }
-            await WaitFor(marked => Matches(marked, "listing") && Matches(marked, "selected") && Matches(marked, "coins"),
+            await WaitFor(marked => Matches(marked, "listing") && WheatSelected(marked) && Matches(marked, "coins"),
                 "Не подтверждена выбранная пшеница или цена в монетах.").ConfigureAwait(false);
             int amount;
             using (Bitmap bitmap = Capture())
             {
-                int stock = ReadNumber(bitmap, "stock");
+                int stock = wheatStock ?? ReadWheatStock(bitmap, wheat);
                 amount = Math.Min(options.Batch, stock - reserve);
                 if (amount < 1)
                 {
@@ -578,7 +946,7 @@ namespace FarmDesk
                 if (!Matches(bitmap, "submit")
                     || (advertised ? !AdvertisementIsEnabled(bitmap) || !AdvertisementIsFree(bitmap) : !AdvertisementIsOff(bitmap)))
                     return false;
-                int remaining = ReadNumber(bitmap, "stock") - amount;
+                int remaining = ReadWheatStock(bitmap, wheat) - amount;
                 if (remaining < reserve || ReadNumber(bitmap, "amount") != amount || ReadNumber(bitmap, "price") != options.Price)
                     return false;
                 result.RemainingStock = remaining;
@@ -588,16 +956,16 @@ namespace FarmDesk
             Stage("Выставляю пшеницу за монеты");
             await Tap(submit).ConfigureAwait(false);
             int confirmed = 0;
-            await WaitFor(marked =>
+            await WaitForRecognition(marked =>
             {
+                if (!CounterSlotsVisible(marked)) { confirmed = 0; return false; }
                 bool occupied = Marker("occupied") == null
                     ? !SlotMatches(marked, "free", slot)
-                    : SlotMatches(marked, "occupied", slot) || IsSold(marked, slot);
-                if (Matches(marked, "shop") && occupied) return ++confirmed >= 2;
+                    : SlotMatches(marked, "occupied", slot) || vision.FindSoldSlots(marked, new[] { slot }, stop).Length != 0;
+                if (occupied) return ++confirmed >= 2;
                 confirmed = 0;
                 return false;
-            },
-                "Выставление партии не подтвердилось. Проверь киоск перед повторным запуском.").ConfigureAwait(false);
+            }, "Жду подтверждения выставленной партии").ConfigureAwait(false);
             result.Listed += amount;
             result.Listings++;
             result.Advertised |= advertised;
@@ -607,28 +975,37 @@ namespace FarmDesk
 
         private async Task<Point?> CollectAndFindFree(CycleResult result)
         {
-            foreach (VisualRegion slot in calibration.Slots)
+            Point[] slots = calibration.Slots.Select(slot =>
+                ScreenVision.Center(slot.ToRectangle(DesktopSurface.FrameWidth, DesktopSurface.FrameHeight))).ToArray();
+            while (true)
             {
-                Point point = ScreenVision.Center(slot.ToRectangle(DesktopSurface.FrameWidth, DesktopSurface.FrameHeight));
-                bool sold;
-                using (Bitmap bitmap = Capture()) sold = Matches(bitmap, "shop") && IsSold(bitmap, point);
-                if (!sold) continue;
+                Point? soldSlot = null;
+                Point? freeSlot = null;
+                await WaitForRecognition(frame =>
+                {
+                    if (!CounterSlotsVisible(frame)) return false;
+                    Point[] sold = vision.FindSoldSlots(frame, slots, stop);
+                    if (sold.Length == 0) freeSlot = slots.Where(slot => SlotMatches(frame, "free", slot))
+                        .Select(slot => (Point?)slot).FirstOrDefault();
+                    else soldSlot = sold[0];
+                    return true;
+                }, "Жду, пока ячейки киоска станут видны").ConfigureAwait(false);
+                if (!soldSlot.HasValue) return freeSlot;
+
+                Point point = soldSlot.Value;
                 Stage("Забираю монеты за проданную партию");
                 await Tap(point).ConfigureAwait(false);
-                await WaitFor(marked => Matches(marked, "shop") && SlotMatches(marked, "free", point),
-                    "Получение монет не подтвердилось.").ConfigureAwait(false);
+                await WaitForRecognition(marked => Matches(marked, "shop") && SlotMatches(marked, "free", point),
+                    "Жду свободную ячейку после сбора монет").ConfigureAwait(false);
                 result.CollectedSales++;
             }
-            using (Bitmap bitmap = Capture())
-            {
-                if (!Matches(bitmap, "shop")) throw new CycleStop("Экран киоска изменился.");
-                foreach (VisualRegion slot in calibration.Slots)
-                {
-                    Point point = ScreenVision.Center(slot.ToRectangle(bitmap.Width, bitmap.Height));
-                    if (SlotMatches(bitmap, "free", point)) return point;
-                }
-            }
-            return null;
+        }
+
+        private bool CounterSlotsVisible(Bitmap frame)
+        {
+            if (!Matches(frame, "shop")) return false;
+            VisualMarker close = Marker("shopClose");
+            return close == null || ScreenVision.Locate(frame, close, ScreenVision.Base(frame, close), 2, 17).HasValue;
         }
 
         private async Task SetNumber(string counter, string minus, string plus, int goal)
@@ -696,7 +1073,9 @@ namespace FarmDesk
                 if (wantAd && free && AdvertisementIsOff(bitmap) && Marker("adOn") != null)
                 {
                     Stage("Включаю бесплатное объявление");
-                    await Tap(ScreenVision.Center(ScreenVision.Base(bitmap, Marker("adIcon") ?? Marker("adOff")))).ConfigureAwait(false);
+                    Rectangle expected = ScreenVision.Base(bitmap, Marker("adIcon") ?? Marker("adOff"));
+                    Rectangle? button = vision.FindSprite(bitmap, "adIcon", Rectangle.Inflate(expected, 14, 14), stop);
+                    await Tap(ScreenVision.Center(button ?? expected)).ConfigureAwait(false);
                     await WaitFor(marked => Matches(marked, "listing") && AdvertisementIsEnabled(marked) && AdvertisementIsFree(marked),
                         "Бесплатное объявление не подтверждено.").ConfigureAwait(false);
                     return true;
@@ -710,21 +1089,33 @@ namespace FarmDesk
             return false;
         }
 
+        private bool AdvertisementHasPrice(Bitmap bitmap)
+        {
+            VisualMarker price = Marker("adPaidBadge");
+            return price != null && (ScreenVision.Matches(bitmap, price, 14) ||
+                ScreenVision.Locate(bitmap, price, ScreenVision.Base(bitmap, price), 6, 14).HasValue);
+        }
+
         private bool AdvertisementIsFree(Bitmap bitmap)
         {
-            return ScreenVision.Matches(bitmap, Marker("adFree"), 10) &&
-                ScreenVision.Matches(bitmap, Marker("adFreePanel"), 8);
+            if (Matches(bitmap, "adUnavailable") || AdvertisementHasPrice(bitmap)) return false;
+            return (ScreenVision.Matches(bitmap, Marker("adFree"), 10) &&
+                    ScreenVision.Matches(bitmap, Marker("adFreePanel"), 8)) ||
+                (ScreenVision.Matches(bitmap, Marker("adFreeAlt"), 10) &&
+                    ScreenVision.Matches(bitmap, Marker("adFreePanelAlt"), 8));
         }
 
         private bool AdvertisementIsOff(Bitmap bitmap)
         {
-            return !AdvertisementIsEnabled(bitmap) && (Matches(bitmap, "adOff") || Matches(bitmap, "adUnavailable")
-                || (AdvertisementIsFree(bitmap) && CountAdvertisementPixels(bitmap, false) >= 35));
+            if (AdvertisementIsEnabled(bitmap)) return false;
+            return Matches(bitmap, "adOff") || Matches(bitmap, "adUnavailable") || Matches(bitmap, "adFreeOff") ||
+                (Matches(bitmap, "adPaidOff") && AdvertisementHasPrice(bitmap)) ||
+                (AdvertisementIsFree(bitmap) && CountAdvertisementPixels(bitmap, false) >= 35);
         }
 
         private bool AdvertisementIsEnabled(Bitmap bitmap)
         {
-            return Marker("adIcon") == null ? Matches(bitmap, "adOn") : CountAdvertisementPixels(bitmap, true) >= 35;
+            return Matches(bitmap, "adOn") || CountAdvertisementPixels(bitmap, true) >= 35;
         }
 
         private int CountAdvertisementPixels(Bitmap image, bool green)
@@ -732,6 +1123,9 @@ namespace FarmDesk
             VisualMarker icon = Marker("adIcon");
             if (icon == null) return 0;
             Rectangle area = ScreenVision.Base(image, icon);
+            VisualMarker paidOff = Marker("adPaidOff");
+            if (green && paidOff != null)
+                area = Rectangle.Union(area, ScreenVision.Base(image, paidOff));
             int count = 0;
             for (int y = area.Top + 7; y < area.Bottom - 11; y += 2)
                 for (int x = area.Left + 8; x < area.Right - 6; x += 2)
@@ -753,7 +1147,36 @@ namespace FarmDesk
             await Task.Delay(1800, stop).ConfigureAwait(false);
         }
 
-        private async Task WaitFor(Func<Bitmap, bool> predicate, string message, int checks = 12, bool handleFull = false)
+        private async Task WaitForRecognition(Func<Bitmap, bool> ready, string waiting)
+        {
+            string previous = currentStage;
+            bool paused = false;
+            var timer = Stopwatch.StartNew();
+            while (true)
+            {
+                using (Bitmap frame = Capture())
+                {
+                    CheckObstacles(frame);
+                    bool recognized = false;
+                    try { recognized = ready(frame); }
+                    catch (CameraNotFound) { }
+                    if (recognized)
+                    {
+                        if (paused) Stage(previous);
+                        return;
+                    }
+                    if (!paused && timer.Elapsed.TotalSeconds >= 3)
+                    {
+                        Stage(waiting, frame);
+                        paused = true;
+                    }
+                }
+                await Task.Delay(paused ? 900 : 260, stop).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<bool> WaitFor(Func<Bitmap, bool> predicate, string message, int checks = 12,
+            bool handleFull = false, bool allowTimeout = false)
         {
             for (int check = 0; check < checks; check++)
             {
@@ -765,11 +1188,12 @@ namespace FarmDesk
                         continue;
                     }
                     CheckObstacles(bitmap);
-                    try { if (predicate(bitmap)) return; }
+                    try { if (predicate(bitmap)) return true; }
                     catch (CameraNotFound) { }
                 }
                 await Task.Delay(260, stop).ConfigureAwait(false);
             }
+            if (allowTimeout) return false;
             throw new CycleStop(message);
         }
 
@@ -777,16 +1201,24 @@ namespace FarmDesk
         {
             CheckObstacles(bitmap);
             Point offset = FindOffset(bitmap);
+            return ReadPlotsAt(bitmap, offset);
+        }
+
+        private Plot[] ReadPlotsAt(Bitmap bitmap, Point offset, bool useColorFallback = true)
+        {
+            var bounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
             return Enumerable.Range(0, points.Length).Select(index =>
             {
-                Point point = PlotPoint(bitmap, index, offset);
+                Point point = Transform(points[index], offset);
+                if (!bounds.Contains(point)) return new Plot { Index = index };
                 string state = ReadPlot(bitmap, point);
                 if (state == "ripe" && ReadCropColor(bitmap, point) == "seeded") state = "seeded";
-                if (calibration.Field != null && (state == null || state == "ripe") &&
+                bool useFieldColors = useColorFallback && (calibration.Field != null || calibration.FieldTemplateScale > 0);
+                if (useFieldColors && (state == null || state == "ripe") &&
                     ReadCropColor(bitmap, new Point(point.X - 8, point.Y + 3)) == "empty" &&
                     ReadCropColor(bitmap, new Point(point.X - 12, point.Y + 1)) == "empty")
                     state = "empty";
-                if (state == null && calibration.Field != null)
+                if (useFieldColors && state == null)
                     state = ReadPlot(bitmap, new Point(point.X + 8, point.Y - 4)) ??
                         ReadPlot(bitmap, new Point(point.X - 7, point.Y - 1)) ?? ReadCropColor(bitmap, point);
                 return new Plot { Index = index, State = state };
@@ -830,14 +1262,14 @@ namespace FarmDesk
         {
             VisualMarker marker = Marker(key);
             return marker == null ? Double.PositiveInfinity :
-                ScreenVision.Distance(image, marker, ScaleAroundCenter(ScreenVision.At(image, marker, point)));
+                ScreenVision.Distance(image, marker, ScaleAroundCenter(ScreenVision.At(image, marker, point), FieldTemplateScale()));
         }
 
         private Point PlotPoint(Bitmap bitmap, int index, Point offset)
         {
             Point point = Transform(points[index], offset);
             if (!new Rectangle(0, 0, bitmap.Width, bitmap.Height).Contains(point))
-                throw new CycleStop("Грядка №" + (index + 1) + " вышла из кадра.");
+                throw new CameraNotFound("Грядка №" + (index + 1) + " вышла из кадра.");
             return point;
         }
 
@@ -908,7 +1340,7 @@ namespace FarmDesk
 
         private sealed class CameraNotFound : Exception
         {
-            public CameraNotFound() : base("Камера сместилась или изменился масштаб. Верни ориентир в кадр.") { }
+            public CameraNotFound(string message = "Камера сместилась или изменился масштаб. Верни ориентир в кадр.") : base(message) { }
         }
 
         private Point Transform(Point point, Point offset)
@@ -925,12 +1357,17 @@ namespace FarmDesk
             return scaled;
         }
 
-        private Rectangle ScaleAroundCenter(Rectangle area)
+        private Rectangle ScaleAroundCenter(Rectangle area, double referenceScale = 1)
         {
             Point center = ScreenVision.Center(area);
-            int width = Math.Max(3, (int)Math.Round(area.Width * cameraScale));
-            int height = Math.Max(3, (int)Math.Round(area.Height * cameraScale));
+            int width = Math.Max(3, (int)Math.Round(area.Width * cameraScale * referenceScale));
+            int height = Math.Max(3, (int)Math.Round(area.Height * cameraScale * referenceScale));
             return new Rectangle(center.X - width / 2, center.Y - height / 2, width, height);
+        }
+
+        private double FieldTemplateScale()
+        {
+            return calibration.FieldTemplateScale > 0 ? calibration.FieldTemplateScale : 1;
         }
 
         private void CheckObstacles(Bitmap bitmap)
@@ -949,18 +1386,18 @@ namespace FarmDesk
         {
             var marker = Marker(tool);
             Rectangle expected = ScreenVision.Base(bitmap, marker);
+            double templateScale = FieldTemplateScale();
+            if (calibration.FieldTemplateScale > 0) expected = ScaleAroundCenter(expected, templateScale);
             VisualMarker target = Marker(tool + "Target");
             if (target != null)
             {
                 Point previous = ScreenVision.Center(ScreenVision.Base(bitmap, target));
                 Point center = ScreenVision.Center(expected);
                 expected.Location = new Point(
-                    plot.X + (int)Math.Round((center.X - previous.X) * cameraScale) - expected.Width / 2,
-                    plot.Y + (int)Math.Round((center.Y - previous.Y) * cameraScale) - expected.Height / 2);
+                    plot.X + (int)Math.Round((center.X - previous.X) * cameraScale * templateScale) - expected.Width / 2,
+                    plot.Y + (int)Math.Round((center.Y - previous.Y) * cameraScale * templateScale) - expected.Height / 2);
             }
-            return ScreenVision.Locate(bitmap, marker, expected, 28, 17)
-                ?? ObjectVision.Find(bitmap, marker, expected, 48, stop, tool == "sickle" ? "sickle" : null)
-                ?? ScreenVision.Locate(bitmap, marker, expected, 105, 17);
+            return vision.FindSprite(bitmap, tool, Rectangle.Inflate(expected, 78, 78), stop);
         }
 
         private bool SlotMatches(Bitmap bitmap, string key, Point point)
@@ -969,24 +1406,16 @@ namespace FarmDesk
             return marker != null && ScreenVision.Locate(bitmap, marker, ScreenVision.At(bitmap, marker, point), 3, 18).HasValue;
         }
 
-        private bool IsSold(Bitmap bitmap, Point point)
+        private bool WheatSelected(Bitmap bitmap)
         {
-            VisualMarker heading = Marker("soldHeader");
-            VisualMarker origin = Marker("soldHeaderOrigin");
-            if (heading != null && origin != null)
-            {
-                Rectangle expected = ScreenVision.Base(bitmap, heading);
-                Point source = ScreenVision.Center(ScreenVision.Base(bitmap, origin));
-                expected.Offset(point.X - source.X, point.Y - source.Y);
-                if (ScreenVision.Locate(bitmap, heading, expected, 4, 19).HasValue) return true;
-            }
-            return SlotMatches(bitmap, "sold", point) || SlotMatches(bitmap, "soldAlt", point);
+            return Matches(bitmap, "selected")
+                || (Matches(bitmap, "selectedWheatIcon") && ScreenVision.Matches(bitmap, Marker("selected"), 28));
         }
 
         private void RequireListing(Bitmap bitmap)
         {
             CheckObstacles(bitmap);
-            if (!Matches(bitmap, "listing") || !Matches(bitmap, "selected") || !Matches(bitmap, "coins"))
+            if (!Matches(bitmap, "listing") || !WheatSelected(bitmap) || !Matches(bitmap, "coins"))
                 throw new CycleStop("Форма продажи за монеты изменилась.");
         }
 
@@ -996,7 +1425,11 @@ namespace FarmDesk
             return calibration.Markers.TryGetValue(key, out found) ? found : null;
         }
 
-        private bool Matches(Bitmap bitmap, string key) { return ScreenVision.Matches(bitmap, Marker(key), 17); }
+        private bool Matches(Bitmap bitmap, string key)
+        {
+            return key == "shop" ? ScreenVision.MatchesShop(bitmap, calibration)
+                : ScreenVision.Matches(bitmap, Marker(key), 17);
+        }
 
         private bool IsFarmScreen(Bitmap bitmap)
         {
@@ -1023,7 +1456,8 @@ namespace FarmDesk
                 VisualMarker marker = Marker(key);
                 if (marker == null) throw new CycleStop("Не настроена кнопка. " + key);
                 Rectangle expected = ScreenVision.Base(bitmap, marker);
-                Rectangle? button = ScreenVision.Locate(bitmap, marker, expected, 6, 17);
+                Rectangle? button = vision.FindSprite(bitmap, key, Rectangle.Inflate(expected, 24, 24), stop)
+                    ?? ScreenVision.Locate(bitmap, marker, expected, 6, 17);
                 if (!button.HasValue) throw new CycleStop("Кнопка не найдена. " + key);
                 await Tap(ScreenVision.Center(button.Value)).ConfigureAwait(false);
             }
@@ -1048,21 +1482,21 @@ namespace FarmDesk
                     catch (CycleStop) { if (surface.IsForeground()) throw; }
                 }
                 surface.ClientBounds();
-                if (!paused) report("Жду возврата в BlueStacks");
+                if (!paused) report("Жду возврата в BlueStacks", null);
                 paused = true;
                 if (stop.WaitHandle.WaitOne(250)) stop.ThrowIfCancellationRequested();
             }
-            if (paused) report(currentStage);
+            if (paused) report(currentStage, null);
             if (lastScreen != null) lastScreen.Dispose();
             lastScreen = (Bitmap)bitmap.Clone();
             return bitmap;
         }
 
-        private void Stage(string text)
+        private void Stage(string text, Bitmap snapshot = null)
         {
             stop.ThrowIfCancellationRequested();
             currentStage = text;
-            report(text);
+            report(text, snapshot);
         }
 
         public void Dispose()

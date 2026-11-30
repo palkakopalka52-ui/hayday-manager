@@ -7,6 +7,8 @@ using System.IO;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -15,6 +17,8 @@ using Microsoft.Win32;
 
 namespace FarmDesk
 {
+    internal enum ZoomControl { None, MouseWheel, DownArrow }
+
     internal sealed class DeviceInfo
     {
         public readonly string Id;
@@ -27,6 +31,7 @@ namespace FarmDesk
         public int Dpi { get; internal set; }
         internal int ConfiguredAdbPort;
         internal int RuntimeAdbPort;
+        internal bool? GameControlsEnabled;
 
         public int AdbPort
         {
@@ -66,7 +71,7 @@ namespace FarmDesk
 
         private static readonly StringComparer IdComparer = StringComparer.OrdinalIgnoreCase;
         private static readonly Regex DeviceSetting = new Regex(
-            @"^bst\.instance\.([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.(display_name|fb_width|fb_height|max_fps|ram|cpus|dpi|status\.adb_port|adb_port)\s*=\s*(.*)$");
+            @"^bst\.instance\.([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.(display_name|fb_width|fb_height|max_fps|ram|cpus|dpi|status\.adb_port|adb_port|game_controls_enabled)\s*=\s*(.*)$");
 
         public readonly string PlayerPath;
         public readonly string AdbPath;
@@ -76,6 +81,7 @@ namespace FarmDesk
 
         private readonly object sync = new object();
         private readonly Dictionary<int, PlayerInstance> startedPlayers = new Dictionary<int, PlayerInstance>();
+        private PlayerInstance embeddedPlayer;
 
         private BlueStacksService(string installDir, string configPath)
         {
@@ -129,6 +135,78 @@ namespace FarmDesk
             return new BlueStacksService(installDir, configPath);
         }
 
+        internal ZoomControl ReadZoomControl()
+        {
+            if (ConfigPath == null) return ZoomControl.None;
+            string maps = Path.Combine(Path.GetDirectoryName(ConfigPath), "Engine", "UserData", "InputMapper");
+            string file = FindFile(Path.Combine(maps, "UserFiles"), GamePackage + ".cfg")
+                ?? FindFile(maps, GamePackage + ".cfg");
+            if (file == null) return ZoomControl.None;
+            try
+            {
+                using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    var map = (InputMap)new DataContractJsonSerializer(typeof(InputMap)).ReadObject(stream);
+                    var scheme = (map == null ? null : map.ControlSchemes) ?? new InputScheme[0];
+                    var controls = scheme.Where(item => item != null && item.Selected)
+                        .SelectMany(item => item.GameControls ?? new InputAction[0])
+                        .Where(action => action != null).ToArray();
+                    if (controls.Any(action => action.Type == "MouseZoom" && action.WheelSettings == 0 &&
+                        String.Equals(action.KeyModifier, "Ctrl", StringComparison.OrdinalIgnoreCase)))
+                        return ZoomControl.MouseWheel;
+                    if (controls.Any(action => action.Type == "Zoom" && String.IsNullOrEmpty(action.KeyModifier) &&
+                        String.Equals(action.KeyOut, "Down", StringComparison.OrdinalIgnoreCase)))
+                        return ZoomControl.DownArrow;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (SerializationException) { }
+            return ZoomControl.None;
+        }
+
+        internal bool HasGameControlsShortcut()
+        {
+            if (ConfigPath == null) return false;
+            const string shortcut = "bst.shortcut.enable_disable_game_controls=\"Ctrl+Shift+F10\"";
+            using (var file = new FileStream(ConfigPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(file, Encoding.UTF8, true))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                    if (String.Equals(line.Replace(" ", "").Trim(), shortcut, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        internal bool? ReadGameControlsEnabled(string instanceId)
+        {
+            DeviceInfo device = ReadDevices().FirstOrDefault(item => IdComparer.Equals(item.Id, instanceId));
+            return device == null ? null : device.GameControlsEnabled;
+        }
+
+        [DataContract]
+        private sealed class InputMap
+        {
+            [DataMember] public InputScheme[] ControlSchemes { get; set; }
+        }
+
+        [DataContract]
+        private sealed class InputScheme
+        {
+            [DataMember] public bool Selected { get; set; }
+            [DataMember] public InputAction[] GameControls { get; set; }
+        }
+
+        [DataContract]
+        private sealed class InputAction
+        {
+            [DataMember] public string Type { get; set; }
+            [DataMember] public string KeyModifier { get; set; }
+            [DataMember] public int? WheelSettings { get; set; }
+            [DataMember] public string KeyOut { get; set; }
+        }
+
         public List<DeviceInfo> ReadDevices()
         {
             var devices = new Dictionary<string, DeviceInfo>(IdComparer);
@@ -174,6 +252,9 @@ namespace FarmDesk
                         case "dpi": device.Dpi = number; break;
                         case "adb_port": device.ConfiguredAdbPort = number <= 65535 ? number : 0; break;
                         case "status.adb_port": device.RuntimeAdbPort = number <= 65535 ? number : 0; break;
+                        case "game_controls_enabled":
+                            if (value == "0" || value == "1") device.GameControlsEnabled = value == "1";
+                            break;
                     }
                 }
             }
@@ -185,6 +266,11 @@ namespace FarmDesk
         {
             lock (sync)
                 return ReadPlayers(ReadDevices());
+        }
+
+        internal void SetEmbeddedPlayer(PlayerInstance player)
+        {
+            lock (sync) embeddedPlayer = player;
         }
 
         public Process Start(string instanceId)
@@ -223,6 +309,9 @@ namespace FarmDesk
 
                 using (var process = VerifyProcess(active))
                 {
+                    if (embeddedPlayer != null && active.Handle == embeddedPlayer.Handle)
+                        return GameWindowHost.OwnsWindow(active) &&
+                            IsWindowEnabled(active.Handle) && PostMessage(active.Handle, 0x0010, IntPtr.Zero, IntPtr.Zero);
                     return process.MainWindowHandle == active.Handle && process.CloseMainWindow();
                 }
             }
@@ -332,8 +421,18 @@ namespace FarmDesk
                     {
                         if (process.HasExited)
                             continue;
-                        handle = process.MainWindowHandle;
-                        title = process.MainWindowTitle;
+                        PlayerInstance embedded = embeddedPlayer;
+                        if (embedded != null && embedded.ProcessId == pid && embedded.StartedAt == startedAt &&
+                            GameWindowHost.OwnsWindow(embedded))
+                        {
+                            handle = embedded.Handle;
+                            title = embedded.Title;
+                        }
+                        else
+                        {
+                            handle = process.MainWindowHandle;
+                            title = process.MainWindowTitle;
+                        }
                     }
                     catch (InvalidOperationException) { continue; }
                     catch (Win32Exception)
@@ -614,5 +713,11 @@ namespace FarmDesk
 
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr memory);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowEnabled(IntPtr window);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     }
 }

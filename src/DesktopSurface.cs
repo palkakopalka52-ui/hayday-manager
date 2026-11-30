@@ -3,7 +3,9 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -11,24 +13,32 @@ namespace FarmDesk
 {
     internal sealed class DesktopSurface
     {
-        private const uint MouseDown = 0x0002, MouseUp = 0x0004;
+        private const uint MouseDown = 0x0002, MouseUp = 0x0004, MouseWheel = 0x0800;
+        private const uint KeyUp = 0x0002;
         public const int FrameWidth = 960, FrameHeight = 540;
         private readonly IntPtr handle;
+        private readonly IntPtr manager;
         private readonly int processId;
+        private IntPtr renderWindow;
+        private FarmCalibration viewportProfile;
+        private VisualRegion gameViewport;
+        private Size viewportClientSize;
 
-        public DesktopSurface(PlayerInstance player)
+        public DesktopSurface(PlayerInstance player, IntPtr manager = default(IntPtr))
         {
             if (player == null || player.Handle == IntPtr.Zero) throw new CycleStop("Окно Android ещё не готово.");
             handle = player.Handle;
             processId = player.ProcessId;
+            this.manager = manager;
         }
 
         public async Task ActivateAsync(CancellationToken stop)
         {
             stop.ThrowIfCancellationRequested();
             ValidateHandle();
-            if (IsIconic(handle)) ShowWindow(handle, 9);
-            SetForegroundWindow(handle);
+            IntPtr root = RootOf(handle);
+            if (IsIconic(root)) ShowWindow(root, 9);
+            SetForegroundWindow(root);
             for (int attempt = 0; attempt < 8; attempt++)
             {
                 if (IsForeground()) return;
@@ -45,19 +55,97 @@ namespace FarmDesk
 
         internal VisualRegion DetectGameViewport(FarmCalibration profile)
         {
-            using (Bitmap current = Capture(profile.Viewport))
-                foreach (string key in new[] { "farm", "farmEnvelope", "shop", "listing", "full", "newspaper" })
+            Rectangle bounds = ForegroundClient();
+            Rectangle? rendered = RenderBounds(bounds);
+            if (rendered.HasValue)
+            {
+                Rectangle area = rendered.Value;
+                area.Offset(-bounds.Left, -bounds.Top);
+                return RememberViewport(profile, VisualRegion.FromRectangle(area, bounds.Width, bounds.Height), bounds.Size);
+            }
+            VisualRegion found;
+            VisualRegion previous = gameViewport ?? profile.Viewport;
+            if (previous != null)
+            {
+                Rectangle preferred = previous.ToRectangle(bounds.Width, bounds.Height);
+                if (IsGameRectangle(preferred))
                 {
-                    VisualMarker marker;
-                    if (profile.Markers.TryGetValue(key, out marker) && ScreenVision.Matches(current, marker, 17))
-                        return profile.Viewport;
+                    preferred.Offset(bounds.Location);
+                    using (Bitmap frame = CaptureRegion(preferred))
+                        if (GameMarkers(profile).Any(marker => ScreenVision.Matches(frame, marker, 17)))
+                            return RememberViewport(profile, previous, bounds.Size);
                 }
-            using (Bitmap client = CaptureClient())
-                return FindGameViewport(client, profile.Markers["farm"]);
+            }
+            using (Bitmap client = CopyScreen(bounds))
+                found = FindGameViewport(client, GameMarkers(profile));
+            return found == null ? null : RememberViewport(profile, found, bounds.Size);
         }
 
-        internal static VisualRegion FindGameViewport(Bitmap client, VisualMarker hud)
+        private Rectangle? RenderBounds(Rectangle client)
         {
+            Rectangle area;
+            if (TryRenderBounds(renderWindow, client, out area)) return area;
+            renderWindow = FindRenderer(handle, processId);
+            return TryRenderBounds(renderWindow, client, out area) ? area : (Rectangle?)null;
+        }
+
+        internal static IntPtr FindRenderer(IntPtr player, int ownerProcess)
+        {
+            IntPtr renderer = IntPtr.Zero;
+            var name = new StringBuilder(128);
+            EnumChildWindows(player, delegate(IntPtr window, IntPtr unused)
+            {
+                uint owner;
+                GetWindowThreadProcessId(window, out owner);
+                if (owner != ownerProcess || !IsWindowVisible(window)) return true;
+                name.Clear();
+                GetClassName(window, name, name.Capacity);
+                if (name.ToString() != "BlueStacksApp") return true;
+                renderer = window;
+                return false;
+            }, IntPtr.Zero);
+            return renderer;
+        }
+
+        private bool TryRenderBounds(IntPtr window, Rectangle client, out Rectangle area)
+        {
+            area = Rectangle.Empty;
+            if (window == IntPtr.Zero || !IsWindowVisible(window) || !IsChild(handle, window)) return false;
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            NativeRect bounds;
+            NativePoint origin = new NativePoint();
+            if (owner != processId || !GetClientRect(window, out bounds) || !ClientToScreen(window, ref origin))
+                return false;
+            area = new Rectangle(origin.X, origin.Y, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top);
+            return client.Contains(area) && IsGameRectangle(area);
+        }
+
+        private static VisualMarker[] GameMarkers(FarmCalibration profile)
+        {
+            return new[] { "farm", "farmEnvelope", "shop", "listing", "full", "newspaper" }
+                .Where(profile.Markers.ContainsKey).Select(key => profile.Markers[key])
+                .Where(marker => marker != null && marker.Region != null && marker.Rgb != null && marker.Rgb.Length == 64)
+                .ToArray();
+        }
+
+        private VisualRegion RememberViewport(FarmCalibration profile, VisualRegion viewport, Size clientSize)
+        {
+            viewportProfile = profile;
+            gameViewport = viewport;
+            viewportClientSize = clientSize;
+            return viewport;
+        }
+
+        private static bool IsGameRectangle(Rectangle rectangle)
+        {
+            return rectangle.Width >= 240 && rectangle.Height >= 150 &&
+                Math.Abs(rectangle.Width / (double)rectangle.Height - 16.0 / 9) < 0.045;
+        }
+
+        internal static VisualRegion FindGameViewport(Bitmap client, VisualMarker[] markers)
+        {
+            if (markers.Length == 0) return null;
             int top = -1, bottom = -1;
             for (int y = 0; y < client.Height; y++)
             {
@@ -77,23 +165,35 @@ namespace FarmDesk
 
             double best = 14;
             VisualRegion viewport = null;
-            Rectangle normalized = hud.Region.ToRectangle(FrameWidth, FrameHeight);
+            byte[] pixels = ScreenVision.CopyPixels(client);
+            var clientBounds = new Rectangle(Point.Empty, client.Size);
+            Rectangle[] references = markers.Select(marker => marker.Region.ToRectangle(FrameWidth, FrameHeight)).ToArray();
             for (int y = Math.Max(0, top - 5); y <= top + 5; y++)
                 for (int end = bottom - 5; end <= Math.Min(client.Height, bottom + 5); end++)
                 {
                     int height = end - y;
                     int width = (int)Math.Round(height * 16.0 / 9);
-                    for (int x = 0; x <= client.Width - width; x++)
+                    if (!IsGameRectangle(new Rectangle(0, 0, width, height))) continue;
+                    double edgePenalty = (Math.Abs(y - top) + Math.Abs(end - bottom)) * 0.5;
+                    if (edgePenalty >= best) continue;
+                    for (int index = 0; index < markers.Length; index++)
                     {
-                        var icon = new Rectangle(x + (int)Math.Round(normalized.X * width / (double)FrameWidth),
-                            y + (int)Math.Round(normalized.Y * height / (double)FrameHeight),
-                            (int)Math.Round(normalized.Width * width / (double)FrameWidth),
-                            (int)Math.Round(normalized.Height * height / (double)FrameHeight));
-                        double score = ScreenVision.Distance(client, hud, icon);
-                        score += (Math.Abs(y - top) + Math.Abs(end - bottom)) * 0.2;
-                        if (score >= best) continue;
-                        best = score;
-                        viewport = VisualRegion.FromRectangle(new Rectangle(x, y, width, height), client.Width, client.Height);
+                        Rectangle reference = references[index];
+                        var icon = new Rectangle((int)Math.Round(reference.X * width / (double)FrameWidth),
+                            y + (int)Math.Round(reference.Y * height / (double)FrameHeight),
+                            Math.Max(1, (int)Math.Round(reference.Width * width / (double)FrameWidth)),
+                            Math.Max(1, (int)Math.Round(reference.Height * height / (double)FrameHeight)));
+                        var search = new ScreenVision.PixelSearch(pixels, client.Width * 3, markers[index], icon.Size);
+                        int firstX = icon.X;
+                        for (int x = 0; x <= client.Width - width; x++)
+                        {
+                            icon.X = firstX + x;
+                            if (!clientBounds.Contains(icon)) continue;
+                            double score = search.Distance(icon, best - edgePenalty) + edgePenalty;
+                            if (score >= best) continue;
+                            best = score;
+                            viewport = VisualRegion.FromRectangle(new Rectangle(x, y, width, height), client.Width, client.Height);
+                        }
                     }
                 }
             return viewport;
@@ -101,7 +201,11 @@ namespace FarmDesk
 
         public Bitmap Capture(VisualRegion crop)
         {
-            Rectangle viewport = View(crop);
+            return CaptureRegion(View(crop));
+        }
+
+        private Bitmap CaptureRegion(Rectangle viewport)
+        {
             using (Bitmap original = CopyScreen(viewport))
             {
                 var output = new Bitmap(FrameWidth, FrameHeight, PixelFormat.Format24bppRgb);
@@ -128,6 +232,70 @@ namespace FarmDesk
         {
             Rectangle viewport = View(crop);
             MoveVerified(viewport, Map(viewport, point));
+        }
+
+        internal async Task ZoomOutAsync(VisualRegion viewport, ZoomControl control, int steps, CancellationToken stop)
+        {
+            stop.ThrowIfCancellationRequested();
+            var center = new Point(FrameWidth / 2, FrameHeight / 2);
+            MovePointer(viewport, center);
+            await RequireKeyboardFocus(stop).ConfigureAwait(false);
+            if (control == ZoomControl.DownArrow)
+            {
+                const uint extended = 0x0001;
+                SendKey(0x28, extended);
+                try { await Task.Delay(350 * steps, stop).ConfigureAwait(false); }
+                finally { SendKey(0x28, extended | KeyUp); }
+                await Task.Delay(470, stop).ConfigureAwait(false);
+                return;
+            }
+
+            SendKey(0x11, 0);
+            try
+            {
+                await Task.Delay(45, stop).ConfigureAwait(false);
+                for (int step = 0; step < steps; step++)
+                {
+                    VerifyPoint(Map(View(viewport), center));
+                    Send(new Input
+                    {
+                        Kind = 0,
+                        Data = new InputData { Mouse = new MouseInput { Flags = MouseWheel, Data = unchecked((uint)-120) } }
+                    });
+                    await Task.Delay(180, stop).ConfigureAwait(false);
+                }
+            }
+            finally { SendKey(0x11, KeyUp); }
+            await Task.Delay(470, stop).ConfigureAwait(false);
+        }
+
+        private async Task RequireKeyboardFocus(CancellationToken stop)
+        {
+            stop.ThrowIfCancellationRequested();
+            ValidateHandle();
+            IntPtr target = RootOf(handle);
+            if (RootOf(GetForegroundWindow()) == target) return;
+            SetForegroundWindow(target);
+            await Task.Delay(110, stop).ConfigureAwait(false);
+            if (RootOf(GetForegroundWindow()) != target) throw new CycleStop("BlueStacks не получил фокус для отдаления камеры.");
+        }
+
+        internal async Task ToggleGameControlsAsync(CancellationToken stop)
+        {
+            await RequireKeyboardFocus(stop).ConfigureAwait(false);
+            SendKey(0x11, 0);
+            try
+            {
+                SendKey(0x10, 0);
+                try
+                {
+                    SendKey(0x79, 0);
+                    try { await Task.Delay(80, stop).ConfigureAwait(false); }
+                    finally { SendKey(0x79, KeyUp); }
+                }
+                finally { SendKey(0x10, KeyUp); }
+            }
+            finally { SendKey(0x11, KeyUp); }
         }
 
         public async Task DragAsync(VisualRegion crop, Point[] route, CancellationToken stop)
@@ -191,6 +359,20 @@ namespace FarmDesk
         private Rectangle View(VisualRegion crop)
         {
             Rectangle client = ForegroundClient();
+            if (viewportProfile != null)
+            {
+                Rectangle native;
+                if (TryRenderBounds(renderWindow, client, out native)) return native;
+                if (client.Size != viewportClientSize)
+                {
+                    if (DetectGameViewport(viewportProfile) == null)
+                        throw new CycleStop("Размер окна изменился. Игровая область пока не распознана.");
+                    client = ForegroundClient();
+                    if (client.Size != viewportClientSize)
+                        throw new CycleStop("Дождись окончания изменения размера окна BlueStacks.");
+                }
+                crop = gameViewport;
+            }
             Rectangle view = crop.ToRectangle(client.Width, client.Height);
             view.Offset(client.Location);
             return view;
@@ -219,7 +401,13 @@ namespace FarmDesk
             if (owner != processId || !IsWindowVisible(handle)) throw new CycleStop("Окно выбранного экземпляра закрылось.");
         }
 
-        internal bool IsForeground() { return RootOf(GetForegroundWindow()) == handle; }
+        internal bool IsForeground()
+        {
+            IntPtr root = RootOf(handle);
+            IntPtr active = RootOf(GetForegroundWindow());
+            return root != IntPtr.Zero && (active == root ||
+                (manager != IntPtr.Zero && active == manager && GetWindow(handle, 4) == manager));
+        }
         private static IntPtr RootOf(IntPtr window) { return GetAncestor(window, 2); }
 
         private void MoveVerified(Rectangle area, Point point)
@@ -231,7 +419,8 @@ namespace FarmDesk
 
         private void VerifyPoint(Point point)
         {
-            if (!IsForeground() || RootOf(WindowFromPoint(new NativePoint { X = point.X, Y = point.Y })) != handle)
+            IntPtr hit = WindowFromPoint(new NativePoint { X = point.X, Y = point.Y });
+            if (!IsForeground() || (hit != handle && !IsChild(handle, hit)))
                 throw new CycleStop("Область Android перекрыта или окно потеряло фокус.");
         }
 
@@ -249,9 +438,18 @@ namespace FarmDesk
 
         private static void SendButton(uint flags)
         {
-            var input = new Input { Kind = 0, Mouse = new MouseInput { Flags = flags } };
+            Send(new Input { Kind = 0, Data = new InputData { Mouse = new MouseInput { Flags = flags } } });
+        }
+
+        private static void SendKey(ushort key, uint flags)
+        {
+            Send(new Input { Kind = 1, Data = new InputData { Keyboard = new KeyboardInput { Key = key, Flags = flags } } });
+        }
+
+        private static void Send(Input input)
+        {
             if (SendInput(1, new[] { input }, Marshal.SizeOf(typeof(Input))) != 1)
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows не приняла жест BlueStacks.");
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows не приняла ввод BlueStacks.");
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -260,20 +458,40 @@ namespace FarmDesk
         [StructLayout(LayoutKind.Sequential)]
         private struct NativeRect { public int Left, Top, Right, Bottom; }
 
+        private delegate bool WindowVisitor(IntPtr window, IntPtr state);
+
         [StructLayout(LayoutKind.Sequential)]
         private struct MouseInput { public int X, Y; public uint Data, Flags, Time; public UIntPtr Extra; }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct Input { public uint Kind; public MouseInput Mouse; }
+        private struct KeyboardInput { public ushort Key, Scan; public uint Flags, Time; public UIntPtr Extra; }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct InputData
+        {
+            [FieldOffset(0)] public MouseInput Mouse;
+            [FieldOffset(0)] public KeyboardInput Keyboard;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Input { public uint Kind; public InputData Data; }
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool GetClientRect(IntPtr window, out NativeRect bounds);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool ClientToScreen(IntPtr window, ref NativePoint point);
         [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr window, WindowVisitor visitor, IntPtr state);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+        [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")]
         private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr window, uint command);
+        [DllImport("user32.dll")]
+        private static extern bool IsChild(IntPtr parent, IntPtr child);
         [DllImport("user32.dll")]
         private static extern IntPtr WindowFromPoint(NativePoint point);
         [DllImport("user32.dll")]
