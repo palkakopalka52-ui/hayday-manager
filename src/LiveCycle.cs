@@ -201,7 +201,8 @@ namespace FarmDesk
                     requiredFrames = 2;
                 }
                 matchingFrames++;
-                requiredFrames = Math.Max(requiredFrames, layout.Confidence < 830 ? 4 : layout.Confidence < 850 ? 3 : 2);
+                int framesForLayout = layout.RecoveredCorner || layout.Confidence < 830 ? 4 : layout.Confidence < 850 ? 3 : 2;
+                requiredFrames = Math.Max(requiredFrames, framesForLayout);
                 return matchingFrames >= requiredFrames && TryApplyDetectedField(frame, layout, requiredFrames, out empty);
             };
 

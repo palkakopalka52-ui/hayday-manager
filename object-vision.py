@@ -1,5 +1,6 @@
 import sys
 from functools import lru_cache
+from math import ceil, floor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).with_name("vision-packages")))
@@ -35,9 +36,9 @@ def dispatch(frame, args):
         result = find_field(frame, min_confidence=0.82 if candidate else 0.85)
         if result is None:
             return ""
-        kiosk, plots, confidence = result
+        kiosk, plots, confidence, recovered_corner = result
         dimensions = (*kiosk, *(value for point in plots for value in point))
-        values = (int(confidence * 1000), *dimensions) if candidate else dimensions
+        values = (int(confidence * 1000), int(recovered_corner), *dimensions) if candidate else dimensions
         return " ".join(map(str, values))
     if args[0] == "sold-slots":
         positions = list(map(int, args[1:]))
@@ -151,8 +152,8 @@ def find_field(frame, min_confidence):
     grid = field_corners(frame, kiosk, transform, extent, shift, slope, kiosk[2] * 0.63, min_confidence)
     if grid is None:
         return None
-    plots, confidence = grid
-    return kiosk, plots, confidence
+    plots, confidence, recovered_corner = grid
+    return kiosk, plots, confidence, recovered_corner
 
 
 @lru_cache(maxsize=8)
@@ -177,6 +178,7 @@ def field_corners(frame, kiosk, transform, extent, shift, slope, pitch, min_conf
     groups = [corner_peaks(flat, variants, kiosk, shift, slope, width, height) for variants in templates]
     tolerance = 0.26 * pitch
     candidates = []
+    recovered_candidates = []
     for score, left, top in groups[0]:
         for top_score, right, top_other in groups[1]:
             columns = grid_span(right - left, pitch)
@@ -188,18 +190,31 @@ def field_corners(frame, kiosk, transform, extent, shift, slope, pitch, min_conf
                     continue
                 last = next((point for point in groups[3]
                              if abs(point[1] - right) <= tolerance and abs(point[2] - bottom) <= tolerance), None)
-                if last is None:
-                    continue
+                recovered = last is None
+                if recovered:
+                    if min_confidence >= 0.85 or min(score, top_score, bottom_score) < 0.84:
+                        continue
+                    last = corner_near(flat, templates[3], right, bottom, tolerance)
+                    if last is None:
+                        continue
+                    _, u, v = last
+                    game_x, game_y = u + v - shift, (v - u + shift) * slope
+                    if not (kiosk[0] + kiosk[2] <= game_x < width - 8 and 8 < game_y < height - 8):
+                        continue
                 confidence = (score + top_score + bottom_score + last[0]) / 4
-                if confidence < min_confidence:
+                if confidence < (0.81 if recovered else min_confidence):
                     continue
                 bounds = ((left + left_other) / 2, (top + top_other) / 2,
                           (right + last[1]) / 2, (bottom + last[2]) / 2)
-                candidates.append((confidence, bounds, columns, rows))
+                (recovered_candidates if recovered else candidates).append((confidence, bounds, columns, rows))
+    recovered = not candidates and bool(recovered_candidates)
+    candidates = candidates or recovered_candidates
     if not candidates:
         return None
     confidence, bounds, columns, rows = max(candidates)
     ambiguity_floor = 0.85 if confidence >= 0.85 else 0.83 if confidence >= 0.83 else min_confidence
+    if recovered:
+        ambiguity_floor = 0.81
     if any(score >= ambiguity_floor and score > confidence - 0.025 and (cols, count) != (columns, rows)
            and sum(abs(a - b) for a, b in zip(rect, bounds)) > pitch
            for score, rect, cols, count in candidates):
@@ -212,7 +227,24 @@ def field_corners(frame, kiosk, transform, extent, shift, slope, pitch, min_conf
         for row in order:
             v = top + (row + 0.5) * (bottom - top) / rows
             plots.append((round(u + v - shift), round((v - u + shift) * slope)))
-    return plots, confidence
+    return plots, confidence, recovered
+
+
+def corner_near(flat, variants, u, v, tolerance):
+    size = variants[0].shape[0]
+    left = max(0, ceil((u - tolerance - size) / 2))
+    top = max(0, ceil((v - tolerance - size) / 2))
+    right = min(flat.shape[1] - size, floor((u + tolerance - size) / 2))
+    bottom = min(flat.shape[0] - size, floor((v + tolerance - size) / 2))
+    if right < left or bottom < top:
+        return None
+    search = flat[top:bottom + size, left:right + size]
+    best = None
+    for template in variants:
+        _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED))
+        if score >= 0.58 and (best is None or score > best[0]):
+            best = (score, 2 * (left + x) + size, 2 * (top + y) + size)
+    return best
 
 
 def grid_span(distance, pitch):

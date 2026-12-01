@@ -17,12 +17,14 @@ namespace FarmDesk
         public readonly Rectangle Kiosk;
         public readonly Point[] Plots;
         public readonly int Confidence;
+        public readonly bool RecoveredCorner;
 
-        public DetectedField(Rectangle kiosk, Point[] plots, int confidence)
+        public DetectedField(Rectangle kiosk, Point[] plots, int confidence, bool recoveredCorner)
         {
             Kiosk = kiosk;
             Plots = plots;
             Confidence = confidence;
+            RecoveredCorner = recoveredCorner;
         }
     }
 
@@ -49,16 +51,19 @@ namespace FarmDesk
         internal DetectedField FindField(Bitmap frame, CancellationToken stop)
         {
             int[] values = ParseNumbers(Run(frame, stop, "field-candidate"));
-            if (values == null || values.Length < 7 || values.Length % 2 != 1 || values[0] < 820 || values[0] > 1000)
+            if (values == null || values.Length < 8 || values.Length % 2 != 0 || values[1] < 0 || values[1] > 1)
+                return null;
+            bool recoveredCorner = values[1] == 1;
+            if (values[0] < (recoveredCorner ? 810 : 820) || values[0] > 1000)
                 return null;
             var bounds = new Rectangle(0, 0, frame.Width, frame.Height);
-            var kiosk = new Rectangle(values[1], values[2], values[3], values[4]);
+            var kiosk = new Rectangle(values[2], values[3], values[4], values[5]);
             if (kiosk.Width < 7 || kiosk.Height < 7 || !bounds.Contains(kiosk)) return null;
-            var plots = new Point[(values.Length - 5) / 2];
+            var plots = new Point[(values.Length - 6) / 2];
             for (int index = 0; index < plots.Length; index++)
-                plots[index] = new Point(values[5 + index * 2], values[6 + index * 2]);
+                plots[index] = new Point(values[6 + index * 2], values[7 + index * 2]);
             return plots.All(bounds.Contains) && plots.Distinct().Count() == plots.Length
-                ? new DetectedField(kiosk, plots, values[0]) : null;
+                ? new DetectedField(kiosk, plots, values[0], recoveredCorner) : null;
         }
 
         internal Point[] FindSoldSlots(Bitmap frame, Point[] slots, CancellationToken stop)
