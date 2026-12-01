@@ -658,9 +658,9 @@ namespace FarmDesk
         {
             ZoomControl control = shared || automatic ? blue.ReadZoomControl() : ZoomControl.None;
             bool restoreControls = false;
-            Func<Task> zoomOut = null;
+            Func<System.Drawing.Point, Task> zoomOut = null;
             if (control != ZoomControl.None)
-                zoomOut = async delegate
+                zoomOut = async delegate(System.Drawing.Point ground)
                 {
                     if (blue.ReadGameControlsEnabled(instance) == false)
                     {
@@ -669,7 +669,7 @@ namespace FarmDesk
                         restoreControls = true;
                         await SetGameControls(surface, instance, true, token).ConfigureAwait(false);
                     }
-                    await surface.ZoomOutAsync(viewport, control, automatic ? 2 : 1, token).ConfigureAwait(false);
+                    await surface.ZoomOutAsync(viewport, ground, control, automatic ? 2 : 1, token).ConfigureAwait(false);
                 };
 
             bool empty = false;

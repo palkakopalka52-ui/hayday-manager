@@ -32,7 +32,7 @@ def dispatch(frame, args):
         return ""
     if args in (["field"], ["field-candidate"]):
         candidate = args[0] == "field-candidate"
-        result = find_field(frame, min_confidence=0.83 if candidate else 0.85)
+        result = find_field(frame, min_confidence=0.82 if candidate else 0.85)
         if result is None:
             return ""
         kiosk, plots, confidence = result
@@ -199,7 +199,7 @@ def field_corners(frame, kiosk, transform, extent, shift, slope, pitch, min_conf
     if not candidates:
         return None
     confidence, bounds, columns, rows = max(candidates)
-    ambiguity_floor = 0.85 if confidence >= 0.85 else min_confidence
+    ambiguity_floor = 0.85 if confidence >= 0.85 else 0.83 if confidence >= 0.83 else min_confidence
     if any(score >= ambiguity_floor and score > confidence - 0.025 and (cols, count) != (columns, rows)
            and sum(abs(a - b) for a, b in zip(rect, bounds)) > pitch
            for score, rect, cols, count in candidates):

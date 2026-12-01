@@ -33,6 +33,7 @@ namespace FarmDesk
             failures += RunCase(log, "Цикл на визуальном стенде", () => FullCycle(log, preview));
             failures += RunCase(log, "Отмена во время созревания", CancelDuringWait);
             failures += RunCase(log, "Созревание при частичном посеве", PartialSowing);
+            failures += RunCase(log, "Точка отдаления камеры", ZoomGround);
             failures += RunCase(log, "Нет семян", NoSeed);
             failures += RunCase(log, "Полный силос", FullSilo);
             failures += RunCase(log, "Перезапуск участка и занятое место продажи", OccupiedSlot);
@@ -87,6 +88,23 @@ namespace FarmDesk
                 int number = new NumberReader().Read(bitmap, region, CancellationToken.None);
                 if (number != 781) throw new InvalidOperationException("Ожидалось 781, распознано " + number + ".");
                 return "781 прочитано из изображения";
+            }
+        }
+
+        private static string ZoomGround()
+        {
+            using (var frame = new Bitmap(DesktopSurface.FrameWidth, DesktopSurface.FrameHeight))
+            using (var graphics = Graphics.FromImage(frame))
+            using (var grass = new SolidBrush(Color.FromArgb(110, 169, 40)))
+            {
+                graphics.Clear(Color.Gold);
+                Require(!LiveCycle.FindClearGround(frame, forZoom: true).HasValue,
+                    "Кадр со спелой пшеницей не даёт безопасной точки для отдаления.");
+                var lawn = new Rectangle(165, 140, 160, 96);
+                graphics.FillRectangle(grass, lawn);
+                Point? target = LiveCycle.FindClearGround(frame, forZoom: true);
+                Require(target.HasValue && lawn.Contains(target.Value), "Отдаление должно начинаться на траве.");
+                return "трава найдена сбоку от поля · без травы жест пропускается";
             }
         }
 

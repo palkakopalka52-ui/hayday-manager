@@ -234,11 +234,10 @@ namespace FarmDesk
             MoveVerified(viewport, Map(viewport, point));
         }
 
-        internal async Task ZoomOutAsync(VisualRegion viewport, ZoomControl control, int steps, CancellationToken stop)
+        internal async Task ZoomOutAsync(VisualRegion viewport, Point ground, ZoomControl control, int steps, CancellationToken stop)
         {
             stop.ThrowIfCancellationRequested();
-            var center = new Point(FrameWidth / 2, FrameHeight / 2);
-            MovePointer(viewport, center);
+            MovePointer(viewport, ground);
             await RequireKeyboardFocus(stop).ConfigureAwait(false);
             if (control == ZoomControl.DownArrow)
             {
@@ -256,7 +255,7 @@ namespace FarmDesk
                 await Task.Delay(45, stop).ConfigureAwait(false);
                 for (int step = 0; step < steps; step++)
                 {
-                    VerifyPoint(Map(View(viewport), center));
+                    VerifyPoint(Map(View(viewport), ground));
                     Send(new Input
                     {
                         Kind = 0,

@@ -127,7 +127,7 @@ namespace FarmDesk
             return result;
         }
 
-        internal async Task<bool> InspectInitialFieldAsync(bool shared, Func<Task> zoomOut, bool automatic)
+        internal async Task<bool> InspectInitialFieldAsync(bool shared, Func<Point, Task> zoomOut, bool automatic)
         {
             Stage(automatic ? "Ищу все видимые грядки" : shared ? "Проверяю поле по киоску" : "Проверяю состояние поля");
             await CloseOrders().ConfigureAwait(false);
@@ -168,7 +168,10 @@ namespace FarmDesk
                 {
                     if (zoomOut == null)
                         throw new CycleStop("Включи управление масштабом Hay Day в BlueStacks или выставь масштаб общего шаблона вручную.");
-                    await zoomOut().ConfigureAwait(false);
+                    Point? ground;
+                    using (Bitmap frame = Capture()) ground = FindClearGround(frame, forZoom: true);
+                    if (!ground.HasValue) break;
+                    await zoomOut(ground.Value).ConfigureAwait(false);
                 }
                 else await Task.Delay(350, stop).ConfigureAwait(false);
             }
@@ -176,12 +179,12 @@ namespace FarmDesk
             throw new CycleStop(String.Format("Подтверждено {0} из {1} грядок.{2}", confirmed, points.Length, hint));
         }
 
-        private async Task<bool> InspectAutomaticField(Func<Task> zoomOut)
+        private async Task<bool> InspectAutomaticField(Func<Point, Task> zoomOut)
         {
             int zoomSteps = zoomOut == null ? 0 : 6;
             DetectedField reference = null;
-            int matchingFrames = 0, misses = 0;
-            bool needsExtraFrame = false, empty = false, confirmed = false;
+            int matchingFrames = 0, requiredFrames = 2, misses = 0;
+            bool empty = false, confirmed = false;
             Func<Bitmap, bool> confirm = frame =>
             {
                 DetectedField layout = IsFarmScreen(frame) ? vision.FindField(frame, stop) : null;
@@ -195,12 +198,11 @@ namespace FarmDesk
                 {
                     reference = layout;
                     matchingFrames = 0;
-                    needsExtraFrame = false;
+                    requiredFrames = 2;
                 }
                 matchingFrames++;
-                needsExtraFrame |= layout.Confidence < 850;
-                return matchingFrames >= (needsExtraFrame ? 3 : 2) &&
-                    TryApplyDetectedField(frame, layout, needsExtraFrame, out empty);
+                requiredFrames = Math.Max(requiredFrames, layout.Confidence < 830 ? 4 : layout.Confidence < 850 ? 3 : 2);
+                return matchingFrames >= requiredFrames && TryApplyDetectedField(frame, layout, requiredFrames, out empty);
             };
 
             for (int step = 0; step < zoomSteps; step++)
@@ -219,14 +221,19 @@ namespace FarmDesk
                     await Task.Delay(260, stop).ConfigureAwait(false);
                 }
                 if (confirmed || !canZoom) break;
+                Point? ground;
+                using (Bitmap frame = Capture())
+                    ground = IsFarmScreen(frame) ? FindClearGround(frame, forZoom: true) : null;
+                if (!ground.HasValue) break;
                 reference = null;
                 misses = 0;
                 Stage("Отдаляю камеру");
-                await zoomOut().ConfigureAwait(false);
+                await zoomOut(ground.Value).ConfigureAwait(false);
                 Stage("Ищу все видимые грядки");
             }
             if (!confirmed)
-                await WaitForRecognition(confirm, "Жду подтверждения поля · покажи участок и киоск").ConfigureAwait(false);
+                await WaitForRecognition(confirm, "Жду подтверждения поля · покажи участок и киоск",
+                    TimeSpan.FromSeconds(15), "Не удалось подтвердить грядки. Покажи весь участок и киоск, закрой игровые меню и нажми «Старт».").ConfigureAwait(false);
             Stage(String.Format("Поле проверено · {0} грядок", points.Length));
             return empty;
         }
@@ -240,7 +247,7 @@ namespace FarmDesk
                     Math.Abs(point.X - first.X) + Math.Abs(point.Y - first.Y) <= 4).All(close => close);
         }
 
-        private bool TryApplyDetectedField(Bitmap bitmap, DetectedField layout, bool needsExtraEvidence, out bool empty)
+        private bool TryApplyDetectedField(Bitmap bitmap, DetectedField layout, int requiredFrames, out bool empty)
         {
             empty = false;
             if (!IsFarmScreen(bitmap)) return false;
@@ -254,13 +261,14 @@ namespace FarmDesk
             cameraOrigin = ScreenVision.Center(layout.Kiosk);
             Plot[] observed = ReadPlotsAt(bitmap, Point.Empty);
             if (!FieldRecognized(observed)) return false;
-            if (needsExtraEvidence)
+            if (requiredFrames > 2)
             {
                 Plot[] templates = ReadPlotsAt(bitmap, Point.Empty, false);
                 if (templates.Count(plot => plot.State != null) * 2 < points.Length) return false;
                 int verified = observed.Count(plot => templates[plot.Index].State != null ||
                     ((plot.State == "ripe" || plot.State == "empty") && ReadCropColor(bitmap, points[plot.Index]) == plot.State));
-                if (verified < MinimumKnownPlots(points.Length)) return false;
+                int minimumVerified = requiredFrames == 4 ? points.Length : MinimumKnownPlots(points.Length);
+                if (verified < minimumVerified) return false;
             }
 
             VisualMarker kiosk = ScreenVision.Make(bitmap, layout.Kiosk);
@@ -625,15 +633,15 @@ namespace FarmDesk
             return vision.FindSprite(frame, "sickle", area, stop).HasValue || vision.FindSprite(frame, "seed", area, stop).HasValue;
         }
 
-        internal static Point? FindClearGround(Bitmap frame)
+        internal static Point? FindClearGround(Bitmap frame, bool forZoom = false)
         {
             Point? best = null;
-            int bestSpread = 55;
+            int bestSpread = forZoom ? 145 : 55;
             for (int y = frame.Height / 6; y < frame.Height * 3 / 4; y += 12)
                 for (int x = frame.Width / 7; x < frame.Width * 6 / 7; x += 12)
                 {
                     var candidate = new Point(x, y);
-                    int spread = ClearGroundSpread(frame, candidate);
+                    int spread = ClearGroundSpread(frame, candidate, forZoom);
                     if (spread >= bestSpread) continue;
                     best = candidate;
                     bestSpread = spread;
@@ -641,14 +649,18 @@ namespace FarmDesk
             return best;
         }
 
-        private static int ClearGroundSpread(Bitmap frame, Point point)
+        private static int ClearGroundSpread(Bitmap frame, Point point, bool forZoom)
         {
             int minRed = 255, minGreen = 255, minBlue = 255;
             int maxRed = 0, maxGreen = 0, maxBlue = 0;
-            for (int y = point.Y - 15; y <= point.Y + 15; y += 3)
-                for (int x = point.X - 15; x <= point.X + 15; x += 3)
+            int radius = forZoom ? 24 : 15;
+            int step = forZoom ? 6 : 3;
+            for (int y = point.Y - radius; y <= point.Y + radius; y += step)
+                for (int x = point.X - radius; x <= point.X + radius; x += step)
                 {
                     Color pixel = frame.GetPixel(x, y);
+                    if (forZoom && (pixel.G < 105 || pixel.G - pixel.R < 8 || pixel.G - pixel.B < 40))
+                        return Int32.MaxValue;
                     if (pixel.R < 50 || pixel.R > 160 || pixel.G < 105 || pixel.G - pixel.R < 24 || pixel.G - pixel.B < 54)
                         return Int32.MaxValue;
                     minRed = Math.Min(minRed, pixel.R);
@@ -1147,7 +1159,8 @@ namespace FarmDesk
             await Task.Delay(1800, stop).ConfigureAwait(false);
         }
 
-        private async Task WaitForRecognition(Func<Bitmap, bool> ready, string waiting)
+        private async Task WaitForRecognition(Func<Bitmap, bool> ready, string waiting,
+            TimeSpan? timeout = null, string timeoutMessage = null)
         {
             string previous = currentStage;
             bool paused = false;
@@ -1165,6 +1178,7 @@ namespace FarmDesk
                         if (paused) Stage(previous);
                         return;
                     }
+                    if (timeout.HasValue && timer.Elapsed >= timeout.Value) throw new CycleStop(timeoutMessage);
                     if (!paused && timer.Elapsed.TotalSeconds >= 3)
                     {
                         Stage(waiting, frame);

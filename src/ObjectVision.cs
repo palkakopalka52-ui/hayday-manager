@@ -49,7 +49,7 @@ namespace FarmDesk
         internal DetectedField FindField(Bitmap frame, CancellationToken stop)
         {
             int[] values = ParseNumbers(Run(frame, stop, "field-candidate"));
-            if (values == null || values.Length < 7 || values.Length % 2 != 1 || values[0] < 830 || values[0] > 1000)
+            if (values == null || values.Length < 7 || values.Length % 2 != 1 || values[0] < 820 || values[0] > 1000)
                 return null;
             var bounds = new Rectangle(0, 0, frame.Width, frame.Height);
             var kiosk = new Rectangle(values[1], values[2], values[3], values[4]);
